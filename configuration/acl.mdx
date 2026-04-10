@@ -1,0 +1,298 @@
+---
+title: "Dragonfly Access Control Lists (ACL) Configuration"
+description: "Configure Dragonfly user access control with ACL commands. Create users, restrict commands and keys, and manage authentication beyond requirepass."
+---
+
+Dragonfly's Access Control List (ACL) system lets you define multiple users, each with its own password, set of allowed commands, and accessible key patterns. ACL is an extension of the simpler `--requirepass` single-password model and is compatible with the Redis ACL API.
+
+## Default user
+
+Every Dragonfly instance starts with a single built-in user named `default`. The default user:
+
+- Is active (`on`)
+- Has no password (`nopass`) — all clients connect as `default` unless another user authenticates
+- Has full access to all commands (`+@all`)
+- Has access to all keys
+
+When `--requirepass` is set, it applies to the `default` user as its password. For fine-grained control, use `ACL SETUSER` to modify the default user or to create additional users.
+
+<Info>ACL commands are admin-level operations. In the default configuration, any connected client can modify ACL rules. Secure your deployment with a password or restrict admin commands to a dedicated admin port.</Info>
+
+---
+
+## ACL commands
+
+### ACL LIST
+
+Returns all users and their ACL rules as a list of strings, one per user.
+
+```
+ACL LIST
+```
+
+Example output:
+
+```
+1) "user default on nopass ~* &* +@all $0"
+2) "user alice on #<password-hash> ~cache:* +@read -@write $0"
+```
+
+Each entry follows the format: `user <name> <status> <password> <key-patterns> <pub/sub-patterns> <commands> $<db-index>`.
+
+---
+
+### ACL SETUSER
+
+Creates or updates a user. Accepts a username followed by one or more rule modifiers.
+
+```
+ACL SETUSER <username> [rules...]
+```
+
+#### Status modifiers
+
+| Modifier | Description |
+|----------|-------------|
+| `on` | Enable the user (allow authentication) |
+| `off` | Disable the user (block authentication) |
+
+#### Password modifiers
+
+| Modifier | Description |
+|----------|-------------|
+| `><password>` | Add this plaintext password |
+| `<<password>` | Remove this plaintext password |
+| `#<sha256-hash>` | Add a pre-hashed SHA-256 password |
+| `!<sha256-hash>` | Remove a pre-hashed SHA-256 password |
+| `nopass` | Allow connection without a password |
+| `resetpass` | Remove all passwords and the `nopass` flag |
+
+#### Command modifiers
+
+| Modifier | Description |
+|----------|-------------|
+| `+<command>` | Allow a specific command (e.g. `+get`) |
+| `-<command>` | Deny a specific command |
+| `+@<category>` | Allow all commands in a category (e.g. `+@read`) |
+| `-@<category>` | Deny all commands in a category |
+| `+@all` | Allow all commands |
+| `-@all` | Deny all commands |
+| `allcommands` | Alias for `+@all` |
+| `nocommands` | Alias for `-@all` |
+
+#### Key pattern modifiers
+
+| Modifier | Description |
+|----------|-------------|
+| `~<pattern>` | Allow read and write access to keys matching this glob pattern |
+| `%R~<pattern>` | Allow read-only access to keys matching this pattern |
+| `%W~<pattern>` | Allow write-only access to keys matching this pattern |
+| `allkeys` | Alias for `~*` |
+| `resetkeys` | Remove all key patterns |
+
+#### Reset modifier
+
+| Modifier | Description |
+|----------|-------------|
+| `reset` | Reset the user to a minimal starting state: `off nopass resetkeys -@all` |
+
+---
+
+### ACL GETUSER
+
+Returns detailed information about a specific user.
+
+```
+ACL GETUSER <username>
+```
+
+Example:
+
+```
+> ACL GETUSER alice
+1) "flags"
+2) 1) "on"
+3) "passwords"
+4) 1) "<sha256-hash>"
+5) "commands"
+6) "+@read -@write"
+7) "keys"
+8) "~cache:*"
+9) "channels"
+10) "&*"
+```
+
+Returns `nil` when the user does not exist.
+
+---
+
+### ACL WHOAMI
+
+Returns the username of the currently authenticated connection.
+
+```
+ACL WHOAMI
+```
+
+---
+
+### ACL DELUSER
+
+Removes one or more users. The `default` user cannot be deleted.
+
+```
+ACL DELUSER <username> [username ...]
+```
+
+Returns the number of users deleted. Open connections for deleted users are immediately terminated.
+
+---
+
+### ACL USERS
+
+Lists all usernames in the registry.
+
+```
+ACL USERS
+```
+
+---
+
+### ACL CAT
+
+Lists all available ACL command categories, or the commands within a specific category.
+
+```
+# List all categories
+ACL CAT
+
+# List commands in a category
+ACL CAT read
+```
+
+---
+
+### ACL LOG
+
+Shows recent ACL security events — commands that were denied due to insufficient permissions.
+
+```
+# Show recent events
+ACL LOG
+
+# Clear the log
+ACL LOG RESET
+```
+
+---
+
+### ACL SAVE
+
+Saves the current ACL rules to the file specified by `--aclfile`. Returns an error if `--aclfile` is not configured.
+
+```
+ACL SAVE
+```
+
+---
+
+### ACL LOAD
+
+Reloads ACL rules from the `--aclfile` on disk, replacing the in-memory rules.
+
+```
+ACL LOAD
+```
+
+---
+
+### ACL GENPASS
+
+Generates a cryptographically secure random password string.
+
+```
+# Generate a 256-bit (64 hex character) password
+ACL GENPASS
+
+# Generate a password with a specific number of bits
+ACL GENPASS 128
+```
+
+---
+
+### ACL DRYRUN
+
+Tests whether a given user is allowed to execute a specific command without actually running it.
+
+```
+ACL DRYRUN <username> <command> [arg ...]
+```
+
+---
+
+## ACL file
+
+You can persist ACL rules to a file using `--aclfile`. Dragonfly loads this file at startup and can reload it at runtime with `ACL LOAD`.
+
+```bash
+./dragonfly --aclfile /etc/dragonfly/users.acl
+```
+
+The file uses the same format as `ACL LIST` output — one rule per line:
+
+```text users.acl
+USER default on nopass ~* +@all $0
+USER alice on >strongpassword ~cache:* +@read $0
+USER bob on >anotherpass ~session:* +@read +@write -@admin $0
+```
+
+---
+
+## Examples
+
+### Read-only user with key prefix restriction
+
+```
+ACL SETUSER readonly on >readpass ~data:* +@read
+```
+
+This user:
+- Is enabled with password `readpass`
+- Can only access keys starting with `data:`
+- Can only run read-category commands
+
+### Admin user with full access
+
+```
+ACL SETUSER admin on >adminpass ~* +@all
+```
+
+### Restricted application user
+
+```
+ACL SETUSER appuser on >apppass ~session:* ~user:* +get +set +del +expire
+```
+
+This user can only run `GET`, `SET`, `DEL`, and `EXPIRE` on keys prefixed with `session:` or `user:`.
+
+### Disable the default user
+
+```
+ACL SETUSER default off
+```
+
+<Warning>Disabling or restricting the `default` user will block all unauthenticated clients. Ensure at least one active admin user exists before disabling the default user.</Warning>
+
+---
+
+## requirepass vs ACL
+
+| Feature | `--requirepass` | ACL SETUSER |
+|---------|----------------|-------------|
+| Number of users | 1 (default) | Unlimited |
+| Per-user command restrictions | No | Yes |
+| Per-user key restrictions | No | Yes |
+| Multiple passwords per user | No | Yes |
+| Runtime changes | CONFIG SET requirepass | ACL SETUSER |
+
+For most production deployments, the ACL system offers significantly more control. `--requirepass` is a convenient shorthand that sets the `default` user's password.

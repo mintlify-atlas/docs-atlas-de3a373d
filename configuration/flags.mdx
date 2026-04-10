@@ -1,0 +1,237 @@
+---
+title: "Dragonfly Configuration Flags and Options Reference"
+description: "Complete reference for all Dragonfly startup configuration flags. Set flags via CLI arguments, a flagfile, or DFLY_ prefixed environment variables."
+---
+
+Dragonfly is configured through command-line flags passed at startup. Every flag can also be supplied via a flagfile or an environment variable, giving you flexibility for container-based and script-driven deployments. This page documents all supported flags drawn directly from the Dragonfly source.
+
+## How to set flags
+
+Flags can be provided in three ways:
+
+<Tabs>
+  <Tab title="CLI arguments">
+    ```bash
+    ./dragonfly --port=6380 --requirepass=secret --maxmemory=4gb
+    ```
+  </Tab>
+  <Tab title="Flagfile">
+    Pass `--flagfile <path>` at startup. Each line in the file contains one flag using an equals sign for key-value pairs. Quotes are not required around values.
+
+    ```text flagfile.conf
+    port=6380
+    requirepass=secret
+    maxmemory=4gb
+    bind=0.0.0.0
+    ```
+
+    ```bash
+    ./dragonfly --flagfile /etc/dragonfly/flagfile.conf
+    ```
+  </Tab>
+  <Tab title="Environment variables">
+    Set `DFLY_<flag_name>` where the flag name is case-sensitive and matches the CLI flag name exactly.
+
+    ```bash
+    export DFLY_port=6380
+    export DFLY_requirepass=secret
+    export DFLY_maxmemory=4gb
+    ./dragonfly
+    ```
+
+    <Note>Command-line flags take precedence over environment variables. Environment variables take precedence over flagfile values.</Note>
+  </Tab>
+</Tabs>
+
+## Example start script
+
+The following command demonstrates common options used in production:
+
+```bash
+./dragonfly-x86_64 \
+  --logtostderr \
+  --requirepass=youshallnotpass \
+  --cache_mode=true \
+  --dbnum 1 \
+  --bind localhost \
+  --port 6379 \
+  --maxmemory=12gb \
+  --keys_output_limit=12288 \
+  --dbfilename dump.rdb
+```
+
+---
+
+## Network flags
+
+<ParamField path="port" type="number" default="6379">
+  Redis connection port. Set to `0` to disable TCP listening (requires `--unixsocket`). Set to `-1` to bind on a random available port.
+</ParamField>
+
+<ParamField path="bind" type="string" default="">
+  Bind address for incoming connections. Use `localhost` to accept only local connections, a specific IP address to accept connections on that interface, or `0.0.0.0` to accept all IPv4 connections. If empty, binds on all interfaces (not advised for production without a password).
+</ParamField>
+
+<ParamField path="requirepass" type="string" default="">
+  Password required for `AUTH` authentication. Can also be set with the `DFLY_PASSWORD` environment variable.
+</ParamField>
+
+<ParamField path="unixsocket" type="string" default="">
+  Path for a Unix domain socket that Dragonfly will listen on for incoming connections. If set along with `--port=0`, TCP is disabled and only the Unix socket is used.
+</ParamField>
+
+<ParamField path="unixsocketperm" type="string" default="">
+  Octal permission bits for the Unix socket (e.g. `0777`). Defaults to the process umask if not set.
+</ParamField>
+
+<ParamField path="tcp_backlog" type="number" default="256">
+  TCP `listen(2)` backlog parameter.
+</ParamField>
+
+<ParamField path="admin_port" type="number" default="0 (disabled)">
+  When set, enables an admin console on this port. The admin console supports both HTTP and RESP protocols. Admin connections are not subject to the regular authentication flow unless `--admin_nopass` is `false`.
+</ParamField>
+
+<ParamField path="admin_bind" type="string" default="">
+  Bind address for the admin console TCP connection. Supports both HTTP and RESP protocols. Defaults to all interfaces when empty.
+</ParamField>
+
+<ParamField path="admin_nopass" type="boolean" default="false">
+  When `true`, enables open admin access on the admin port without requiring an auth token.
+</ParamField>
+
+<ParamField path="announce_port" type="number" default="0">
+  The port that Dragonfly announces to cluster clients and to a replication master. When `0`, the value of `--port` is used.
+</ParamField>
+
+---
+
+## Memory flags
+
+<ParamField path="maxmemory" type="string" default="0 (auto)">
+  Maximum memory Dragonfly is allowed to use. Accepts human-readable byte values such as `512MB`, `2G`, or `1.25GiB` (case-insensitive; both `GB` and `GiB` are accepted). When set to `0`, Dragonfly automatically determines the limit based on available system or container memory. Must be at least 256 MiB per proactor thread.
+</ParamField>
+
+<ParamField path="cache_mode" type="boolean" default="false">
+  When `true`, Dragonfly behaves as a cache and evicts entries least likely to be accessed again when approaching the `maxmemory` limit. See the [novel cache design](https://dragonflydb.io/docs) section for more detail.
+</ParamField>
+
+---
+
+## Storage flags
+
+<ParamField path="dir" type="string" default="">
+  Working directory for snapshots and the RDB file. The Docker image defaults to `/data`; the CLI binary defaults to the current directory.
+</ParamField>
+
+<ParamField path="dbfilename" type="string" default="dump-{timestamp}">
+  Filename used when saving and loading the database. Supports the `{timestamp}`, `{Y}`, `{m}`, and `{d}` macros for date-based naming.
+</ParamField>
+
+<ParamField path="dbnum" type="number" default="16">
+  Maximum number of databases available via the `SELECT` command.
+</ParamField>
+
+<ParamField path="snapshot_cron" type="string" default="">
+  Cron schedule expression (minute granularity) for automatic backups. Uses standard crontab syntax.
+
+  | Expression | Description |
+  |---|---|
+  | `* * * * *` | Every minute |
+  | `*/5 * * * *` | Every 5 minutes |
+  | `0 0 * * *` | Daily at midnight |
+  | `0 6 * * 1-5` | Weekdays at 06:00 |
+
+</ParamField>
+
+<ParamField path="df_snapshot_format" type="boolean" default="true">
+  When `true`, saves snapshots in Dragonfly's native snapshot format. Set to `false` to save in standard RDB format.
+</ParamField>
+
+---
+
+## Performance flags
+
+<ParamField path="hz" type="number" default="100">
+  Base frequency (in Hz) at which Dragonfly performs background tasks such as key expiry evaluation. Lower values reduce CPU usage when idle at the cost of a slower eviction rate. Decreasing below the default is not advised in production.
+</ParamField>
+
+<ParamField path="pipeline_buffer_limit" type="string" default="128MB">
+  Amount of memory reserved for storing pipeline requests, per I/O thread. Clients sending excessively large pipelines may deadlock if this limit is too low.
+</ParamField>
+
+<ParamField path="conn_io_threads" type="number" default="0 (auto)">
+  Number of threads used for handling server connections. When `0`, Dragonfly chooses automatically.
+</ParamField>
+
+<ParamField path="proactor_threads" type="number" default="0 (auto)">
+  Number of proactor (worker) threads. When `0`, Dragonfly determines the count from available CPU cores or cgroup limits.
+</ParamField>
+
+---
+
+## HTTP console flags
+
+<ParamField path="primary_port_http_enabled" type="boolean" default="true">
+  When `true`, Dragonfly serves an HTTP console on the main TCP port. The server automatically detects whether an incoming connection is HTTP or RESP. Disable with `--noprimary_port_http_enabled` when exposing the port publicly.
+</ParamField>
+
+<ParamField path="expose_http_api" type="boolean" default="false">
+  When `true`, exposes a `POST /api` handler that accepts Redis commands as a JSON array.
+</ParamField>
+
+---
+
+## Memcached flags
+
+<ParamField path="memcached_port" type="number" default="0 (disabled)">
+  When set to a non-zero value, enables Memcached-compatible API on this port. Dragonfly supports all Memcached commands except `cas`.
+</ParamField>
+
+---
+
+## Cluster flags
+
+<ParamField path="cluster_mode" type="string" default="">
+  Enables cluster mode. Accepted values are `emulated` (single-node cluster emulation) or `yes` (real cluster). See [Cluster Mode Configuration](/configuration/cluster) for full details.
+</ParamField>
+
+<ParamField path="cluster_announce_ip" type="string" default="">
+  IP address that Dragonfly announces to cluster clients. When empty, the local bind address is used.
+</ParamField>
+
+---
+
+## Replication flags
+
+<ParamField path="keys_output_limit" type="number" default="8192">
+  Maximum number of keys returned by the `KEYS` command. The result is truncated to avoid excessive memory use when a large keyspace is scanned.
+</ParamField>
+
+<ParamField path="replicaof" type="string" default="">
+  Specifies a replication master to follow. Format: `<IPv4>:<PORT>`, `host:<PORT>`, or `[<IPv6>]:<PORT>`.
+</ParamField>
+
+---
+
+## Other flags
+
+<ParamField path="pidfile" type="string" default="">
+  When set, Dragonfly writes its PID to this file on startup.
+</ParamField>
+
+<ParamField path="version_check" type="boolean" default="true">
+  When `true`, Dragonfly checks for new releases once per day.
+</ParamField>
+
+<ParamField path="logtostderr" type="boolean" default="false">
+  When set, log output is written to stderr instead of log files. Useful for container deployments.
+</ParamField>
+
+<ParamField path="user" type="string" default="">
+  Drop process privileges to this user after binding ports. Accepts a username or numeric UID. If `--dir` is set, the data directory is recursively `chown`ed to this user. Linux only.
+</ParamField>
+
+<ParamField path="aclfile" type="string" default="">
+  Path to an ACL file to load user definitions from at startup. See [Access Control Lists](/configuration/acl) for details.
+</ParamField>

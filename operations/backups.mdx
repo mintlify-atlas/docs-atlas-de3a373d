@@ -1,0 +1,102 @@
+---
+title: "Configuring Backups and Snapshots in Dragonfly"
+description: "Learn how to configure RDB snapshots, schedule automatic backups with cron, trigger manual saves, and store snapshots in cloud object storage."
+---
+
+Dragonfly persists data by writing RDB snapshots—binary files compatible with the Redis RDB format—to disk. Because Dragonfly never forks a child process to create a snapshot, the memory footprint stays flat during the save operation, a significant improvement over Redis's copy-on-write approach. This page explains every configuration option that controls where, when, and how snapshots are taken.
+
+## Snapshot file location and name
+
+Two flags control where snapshots land on disk:
+
+| Flag | Default (Docker) | Default (CLI) | Description |
+|------|-----------------|---------------|-------------|
+| `--dir` | `/data` | `""` (current directory) | Directory where snapshot files are written |
+| `--dbfilename` | `dump` | `dump` | Base name for the snapshot file |
+
+When Dragonfly starts, it looks for a file named `<dbfilename>` inside `<dir>`. If the file exists, Dragonfly loads it automatically before accepting connections.
+
+```bash
+# Store snapshots in /var/lib/dragonfly, named mydb.rdb
+dragonfly --dir=/var/lib/dragonfly --dbfilename=mydb.rdb
+```
+
+<Note>
+In Docker, the `/data` directory is used by default. Mount a host volume with `-v /host/path:/data` to persist snapshots across container restarts.
+</Note>
+
+## Scheduled snapshots with `--snapshot_cron`
+
+The `--snapshot_cron` flag accepts a standard five-field cron expression (minute granularity) that tells Dragonfly when to automatically write a snapshot. The default is an empty string, meaning automatic snapshots are disabled.
+
+```bash
+dragonfly --snapshot_cron="0 * * * *"
+```
+
+### Cron expression examples
+
+| Expression | Description |
+|------------|-------------|
+| `* * * * *` | At every minute |
+| `*/5 * * * *` | At every 5th minute |
+| `5 */2 * * *` | At minute 5 past every 2nd hour |
+| `0 0 * * *` | At 00:00 (midnight) every day |
+| `0 6 * * 1-5` | At 06:00 (dawn) from Monday through Friday |
+
+## Triggering a manual snapshot
+
+<Tabs>
+  <Tab title="BGSAVE">
+    `BGSAVE` triggers an immediate background RDB snapshot. Dragonfly serializes all shards concurrently without forking.
+
+    ```bash
+    redis-cli BGSAVE
+    # OK
+    ```
+  </Tab>
+  <Tab title="BGREWRITEAOF">
+    `BGREWRITEAOF` is accepted for Redis compatibility. In Dragonfly it rewrites the AOF representation of the data, but the primary persistence mechanism remains RDB snapshots.
+
+    ```bash
+    redis-cli BGREWRITEAOF
+    # Background append only file rewriting started
+    ```
+  </Tab>
+</Tabs>
+
+## Fork-less snapshotting
+
+<Note>
+Unlike Redis, Dragonfly never calls `fork()` to create a snapshot. Redis's copy-on-write mechanism can temporarily double memory usage during a `BGSAVE`—the parent keeps serving writes while the child holds a copy of every written page. Dragonfly's shared-nothing architecture lets each shard thread serialize its own slice of data directly, with no process duplication. The benchmark below shows Dragonfly's memory remaining flat while Redis nearly tripled its footprint during a snapshot on the same dataset.
+</Note>
+
+Internally, snapshot isolation is maintained through a version counter on each DashTable bucket. When the snapshot starts, each shard captures the current epoch. Entries with a version at or below that epoch are serialized by the background fiber. Concurrent writes bump the entry's version above the epoch and are handled by an `OnDbChange` hook that serializes the pre-mutation value before applying the write—preserving exact point-in-time consistency without a fork.
+
+## How snapshots are loaded on startup
+
+When Dragonfly starts, it checks whether a file named `<dbfilename>` exists in `<dir>`. If found, the RDB file is loaded before the server begins accepting client connections. The load is parallel: each shard thread processes its portion of the snapshot data independently, making startup fast even for large datasets.
+
+## Cloud object storage
+
+Dragonfly can write snapshots directly to Amazon S3 or Google Cloud Storage when built with the corresponding CMake options:
+
+<CardGroup cols={2}>
+  <Card title="Amazon S3" icon="aws">
+    Build with `-DWITH_AWS=ON` to enable S3 snapshot destinations. Snapshots can be directed to an S3 bucket by providing an `s3://` URI as the `--dir` value.
+  </Card>
+  <Card title="Google Cloud Storage" icon="google">
+    Build with `-DWITH_GCP=ON` to enable GCS snapshot destinations. Use a `gs://` URI as the `--dir` value to write directly to a GCS bucket.
+  </Card>
+</CardGroup>
+
+## Complete startup example
+
+```bash
+dragonfly \
+  --dir=/data/snapshots \
+  --dbfilename=production.rdb \
+  --snapshot_cron="0 */6 * * *" \
+  --requirepass=youshallnotpass
+```
+
+This starts Dragonfly with snapshots stored in `/data/snapshots/production.rdb`, automatically saved every six hours, and password-protected.

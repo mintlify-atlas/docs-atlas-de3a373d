@@ -1,0 +1,161 @@
+---
+title: "Dragonfly Replication: Primary and Replica Setup"
+description: "Set up primary-replica replication in Dragonfly using REPLICAOF, monitor sync state with INFO replication, and promote a replica with REPLICAOF NO ONE."
+---
+
+Dragonfly supports primary-replica replication compatible with the Redis replication protocol as well as a native Dragonfly-to-Dragonfly replication path that takes advantage of Dragonfly's multi-shard architecture. When a Dragonfly instance connects to a Dragonfly primary, it automatically negotiates the faster native protocol; when connecting to a Redis primary, it falls back to the standard Redis `PSYNC`-based flow. This page covers how to configure, monitor, and manage replication.
+
+## Setting up a replica
+
+Use the `REPLICAOF` command on the instance you want to act as a replica:
+
+```bash
+REPLICAOF <primary-host> <primary-port>
+```
+
+### Example
+
+```bash
+# On the replica instance
+redis-cli -h replica-host REPLICAOF primary-host 6379
+# OK
+```
+
+After the command is accepted, the replica:
+
+<Steps>
+  <Step title="TCP connection">
+    Establishes a TCP connection to the primary and performs an initial handshake (`PING` / `REPLCONF`).
+  </Step>
+  <Step title="Capability negotiation">
+    Exchanges capability flags. If the primary is a Dragonfly instance, the replica negotiates the native Dragonfly sync protocol (`CAPA DREP`); otherwise it falls back to Redis `PSYNC`.
+  </Step>
+  <Step title="Full synchronization">
+    The primary serializes its dataset (one RDB stream per shard for Dragonfly-to-Dragonfly, or a single RDB stream for Redis compatibility) and streams it to the replica.
+  </Step>
+  <Step title="Stable-state replication">
+    After the full sync completes, the primary streams an ongoing journal of write commands to keep the replica up to date.
+  </Step>
+</Steps>
+
+<Note>
+Dragonfly supports partial resynchronization (`replica_partial_sync`). If the replica reconnects after a brief disconnection and the primary's replication backlog still contains the missing entries, a full re-sync is skipped.
+</Note>
+
+## Promoting a replica to primary
+
+To stop replication and promote the replica to an independent primary:
+
+```bash
+REPLICAOF NO ONE
+```
+
+After this command, the instance stops consuming the replication stream and becomes a standalone primary. All data already received from the previous primary is preserved.
+
+## Monitoring replication with `INFO replication`
+
+The `INFO replication` section exposes the current replication state. The output differs depending on whether the instance is acting as a primary or a replica.
+
+<Tabs>
+  <Tab title="Primary output">
+    ```
+    role:master
+    connected_slaves:1
+    slave0:ip=192.168.1.10,port=6379,state=stable_sync,lag=0
+    master_replid:abc123...
+    ```
+
+    | Field | Description |
+    |-------|-------------|
+    | `role` | `master` when no `REPLICAOF` is active |
+    | `connected_slaves` | Number of replicas currently connected |
+    | `slave<n>` | IP, port, replication state, and LSN lag for each replica |
+    | `master_replid` | Replication ID used for partial sync |
+  </Tab>
+  <Tab title="Replica output">
+    ```
+    role:slave
+    master_host:primary-host
+    master_port:6379
+    master_link_status:up
+    master_last_io_seconds_ago:1
+    master_sync_in_progress:0
+    master_replid:abc123...
+    slave_repl_offset:12345
+    slave_priority:100
+    slave_read_only:1
+    psync_attempts:1
+    psync_successes:1
+    ```
+
+    | Field | Description |
+    |-------|-------------|
+    | `role` | `slave` (or `replica` when `info_replication_valkey_compatible=false`) |
+    | `master_host` / `master_port` | Address of the primary |
+    | `master_link_status` | `up` if connected, `down` if disconnected |
+    | `master_sync_in_progress` | `1` during full sync, `0` during stable state |
+    | `slave_repl_offset` | How many bytes of the journal the replica has consumed |
+    | `slave_priority` | Priority score used by Sentinel for failover selection |
+    | `psync_attempts` / `psync_successes` | Partial sync counters |
+  </Tab>
+</Tabs>
+
+## Dragonfly-native replication protocol
+
+When both primary and replica are Dragonfly instances, the native protocol is used automatically. It uses one independent TCP flow per shard thread rather than a single stream, enabling parallel data transfer:
+
+- Each `DflyShardReplica` object manages a single shard flow.
+- During full sync, all shard flows transfer snapshot data concurrently.
+- After full sync, each flow carries an independent journal stream for its shard.
+- Journal Log Sequence Numbers (LSNs) are tracked per shard, enabling partial resync at shard granularity.
+
+<Warning>
+The Dragonfly-native replication protocol and its partial sync support are still evolving. For production deployments requiring guaranteed durability, test your failover workflow thoroughly and monitor `psync_successes` to confirm partial resync is functioning as expected.
+</Warning>
+
+## Configuration flags
+
+| Flag | Default | Description |
+|------|---------|-------------|
+| `--replicaof` | `""` | Set primary host and port at startup (e.g., `primary-host:6379`) |
+| `--replica_priority` | `100` | Priority score published in `INFO replication` for Sentinel-based failover |
+| `--replica_announce_ip` | `""` | IP address the replica announces to the primary |
+| `--announce_port` | `0` | Port the replica announces to the primary (falls back to `--port`) |
+| `--replica_partial_sync` | `true` | Use partial sync when reconnecting after a brief disconnection |
+| `--master_connect_timeout_ms` | `20000` | Timeout in ms for establishing the initial connection to the primary |
+| `--master_reconnect_timeout_ms` | `1000` | Timeout in ms for reconnection attempts |
+| `--break_replication_on_master_restart` | `false` | Stop replicating if the primary restarts, preventing accidental data loss |
+| `--replication_acks_interval` | `1000` | Interval in ms between replication acknowledgment messages |
+
+## Failover
+
+<Steps>
+  <Step title="Detect primary failure">
+    Monitor `master_link_status` in `INFO replication` on the replica. When it transitions from `up` to `down`, the primary is unreachable.
+  </Step>
+  <Step title="Promote the replica">
+    Issue `REPLICAOF NO ONE` on the chosen replica to make it the new primary.
+
+    ```bash
+    redis-cli -h replica-host REPLICAOF NO ONE
+    ```
+  </Step>
+  <Step title="Redirect other replicas">
+    Point any remaining replicas at the newly promoted primary.
+
+    ```bash
+    redis-cli -h other-replica REPLICAOF new-primary-host 6379
+    ```
+  </Step>
+  <Step title="Update application configuration">
+    Update your application's connection string to point to the new primary.
+  </Step>
+</Steps>
+
+<Note>
+Dragonfly is compatible with Redis Sentinel for automated failover. The `replica_priority` flag controls which replica Sentinel selects as the new primary—lower values are preferred.
+</Note>
+
+## TLS replication
+
+TLS can be enabled on replication connections by building Dragonfly with TLS support and setting `--tls_replication=true`. This encrypts the full-sync RDB stream and the ongoing journal traffic between primary and replica.

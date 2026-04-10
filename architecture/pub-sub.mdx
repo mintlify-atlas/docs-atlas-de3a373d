@@ -1,0 +1,200 @@
+---
+title: "Pub/Sub Architecture and Message Delivery in Dragonfly"
+description: "Learn how Dragonfly uses a lock-free RCU ChannelStore and per-thread backpressure to deliver pub/sub messages across a shared-nothing architecture."
+keywords: ['dragonfly', 'pub/sub', 'publish', 'subscribe', 'RCU', 'ChannelStore', 'backpressure', 'SPUBLISH', 'pattern subscribe']
+---
+
+Dragonfly implements the Redis Publish-Subscribe messaging paradigm within its shared-nothing, multi-threaded architecture. The core challenge is that subscriptions must be globally visible across all threads, but taking a global lock on every `PUBLISH` would create a severe bottleneck. Dragonfly solves this with a centralized `ChannelStore` updated via Read-Copy-Update (RCU), giving the publish path lock-free reads while keeping subscription mutations safe.
+
+## Pub/sub flavors
+
+Dragonfly supports three distinct pub/sub modes:
+
+| Flavor | Commands | Scope | Cluster mode |
+|---|---|---|---|
+| **Standard** | `PUBLISH`, `SUBSCRIBE`, `UNSUBSCRIBE` | Global (all channels) | Not supported |
+| **Pattern** | `PSUBSCRIBE`, `PUNSUBSCRIBE` | Global (glob-matched channels) | Not supported |
+| **Sharded** | `SPUBLISH`, `SSUBSCRIBE`, `SUNSUBSCRIBE` | Per-slot (channel name determines slot) | Supported |
+
+Standard and pattern pub/sub route messages to all threads regardless of which shard a channel name hashes to. Sharded pub/sub routes messages only to the shard that owns the channel's slot, which is compatible with cluster mode.
+
+## The ChannelStore and RCU
+
+The global subscription registry is a `ChannelStore` — a centralized structure that maps channel names and glob patterns to their subscriber lists.
+
+The key design principle is that **reads are lock-free**. When a thread processes a `PUBLISH` or `SPUBLISH` command, it reads its thread-local pointer to the most recent `ChannelStore` snapshot and looks up subscribers directly, without acquiring any lock.
+
+**Writes** (`SUBSCRIBE`, `UNSUBSCRIBE`, `PSUBSCRIBE`, `PUNSUBSCRIBE`) are serialized by a single mutex. A write proceeds by:
+
+1. Acquiring the update mutex.
+2. Copying the affected portion of the current `ChannelStore`.
+3. Applying the mutation to the copy.
+4. Atomically swapping the global pointer to the new store.
+5. Notifying all threads to update their local pointers.
+6. Freeing the old data structures only after all threads have acknowledged the new pointer.
+
+This is the RCU pattern. Old `SubscribeMap` pointers are not freed immediately because concurrent `PUBLISH` operations on other threads may still be reading them. They are deferred until every thread has confirmed it has moved to the new snapshot.
+
+<Note>
+The `UpdatablePointer` type wraps a `std::atomic<SubscribeMap*>` using `memory_order_acquire` on reads and `memory_order_release` on writes. This guarantees that a thread reading the pointer also sees the fully constructed `SubscribeMap` the writer published.
+</Note>
+
+## Two levels of RCU
+
+The `ChannelStoreUpdater` applies mutations at two granularities to minimize copy work:
+
+**ChannelMap-level copy** — used when a channel slot must be added (first subscriber to a channel) or removed (last subscriber leaves). The entire `ChannelMap` is shallow-copied, the slot is added or removed, a new `ChannelStore` is allocated, and the global pointer is swapped.
+
+**SubscribeMap-level RCU** — used when adding or removing a subscriber to a channel that already exists in the map. Only the `SubscribeMap` for that specific channel is copied and swapped. No new `ChannelStore` or `ChannelMap` is needed.
+
+This two-level scheme minimizes allocation and copy work for the common case of subscribers joining or leaving existing channels.
+
+## PUBLISH message flow
+
+When a client issues `PUBLISH channel message`:
+
+<Steps>
+  <Step title="Fetch subscribers">
+    The `ChannelStore` is read lock-free via the thread-local pointer. Exact-match subscribers are looked up by channel name. Pattern subscribers are found by testing each registered glob pattern against the channel name using `GlobMatcher`.
+
+    Results are sorted by thread ID to enable efficient per-thread dispatch.
+  </Step>
+  <Step title="Backpressure check">
+    For each unique destination thread, Dragonfly checks whether that thread's subscriber message buffer is below the `publish_buffer_limit` (default: 128 MB). If the limit is exceeded, the publishing fiber blocks until the destination thread drains its queue below the limit. The OS thread is not blocked — only the fiber.
+  </Step>
+  <Step title="Build shared message buffer">
+    The channel name and message payload are copied into a single `shared_ptr<char[]>` buffer. All subscriber `PubMessage` objects hold a copy of this `shared_ptr` and `string_view` references into it. This avoids a separate string allocation per subscriber.
+  </Step>
+  <Step title="Cross-thread dispatch">
+    A brief (non-preempting) callback is dispatched to every I/O thread. Each thread uses the sorted subscriber list to find its local subscribers and calls `conn->SendPubMessageAsync(PubMessage{...})` for each one, pushing the message onto the connection's dispatch queue.
+  </Step>
+  <Step title="Return subscriber count">
+    The total number of subscribers that received the message is returned to the publishing client.
+  </Step>
+</Steps>
+
+## Message delivery pipeline
+
+For Redis connections (which handle all pub/sub traffic), each connection runs two fibers:
+
+- **IoLoop** — the main connection fiber. It calls `recv()` (blocking the fiber, not the thread), parses incoming Redis commands, and pushes them to a pipeline queue.
+- **AsyncFiber** — a dedicated consumer fiber that drains both the pipeline queue and the dispatch queue (which carries pub/sub messages, monitor events, and cluster migration requests).
+
+The dispatch queue takes default priority over the pipeline queue. After processing `async_dispatch_quota` (default: 100) dispatch queue items without interleaving pipeline work, the AsyncFiber yields to let the IoLoop parse pending socket data. This prevents a flood of pub/sub messages from starving command processing.
+
+## Backpressure system
+
+Without backpressure, a fast publisher sending to a slow subscriber can cause unbounded memory growth in the dispatch queues, eventually exhausting server memory.
+
+Dragonfly tracks subscriber message memory at two levels:
+
+- **Per-thread**: an atomic `subscriber_bytes` counter in a `QueueBackpressure` struct.
+- **Per-connection**: a `dispatch_q_subscriber_bytes_` member on each connection.
+
+Memory is incremented when a message is enqueued and decremented after it is processed. Before dispatching to a destination thread, `ChannelStore::SendMessages` calls `Connection::EnsureMemoryBudget(sub_thread)`:
+
+```cpp
+void QueueBackpressure::EnsureBelowLimit() {
+  pubsub_ec.await([this] {
+    return subscriber_bytes.load(memory_order_relaxed) <= publish_buffer_limit;
+  });
+}
+```
+
+The publishing fiber awaits until the destination thread's subscriber memory drops below the limit. When the AsyncFiber drains a message that brings the thread below the limit, it notifies exactly one blocked publisher, avoiding spurious wake-ups.
+
+<Warning>
+The default `publish_buffer_limit` is 128 MB per thread. Under extreme slow-subscriber conditions, this is the maximum memory Dragonfly will buffer before blocking publishers. The limit is configurable via `--publish_buffer_limit`.
+</Warning>
+
+## Usage examples
+
+### Standard pub/sub
+
+In one terminal, subscribe to a channel:
+
+```bash
+redis-cli SUBSCRIBE news
+```
+
+In another terminal, publish a message:
+
+```bash
+redis-cli PUBLISH news "hello world"
+```
+
+The subscribing client receives:
+
+```
+1) "message"
+2) "news"
+3) "hello world"
+```
+
+### Pattern subscriptions
+
+Subscribe to all channels matching a glob pattern:
+
+```bash
+redis-cli PSUBSCRIBE "news.*"
+```
+
+Publish to any matching channel:
+
+```bash
+redis-cli PUBLISH news.sports "match update"
+redis-cli PUBLISH news.finance "market close"
+```
+
+The subscriber receives `pmessage` responses that include the matched pattern:
+
+```
+1) "pmessage"
+2) "news.*"
+3) "news.sports"
+4) "match update"
+```
+
+### Sharded pub/sub (cluster-compatible)
+
+Sharded pub/sub routes messages to the shard that owns the channel's slot, making it compatible with cluster mode:
+
+```bash
+# Subscribe on one connection
+redis-cli SSUBSCRIBE orders
+
+# Publish on another connection
+redis-cli SPUBLISH orders "order-1234"
+```
+
+<Note>
+Standard `PUBLISH` and `SUBSCRIBE` are not supported in cluster mode and return an error. Use `SPUBLISH` and `SSUBSCRIBE` for cluster-compatible pub/sub.
+</Note>
+
+## Keyspace event notifications
+
+Dragonfly integrates expired-key notifications through the pub/sub system. When enabled via `--notify_keyspace_events`, expired keys are published to `__keyevent@<db>__:expired` using the same `SendMessages` path as regular pub/sub. Clients subscribed to this channel receive notifications through the standard dispatch pipeline.
+
+```bash
+# Enable expired-key notifications
+redis-cli CONFIG SET notify-keyspace-events Ex
+
+# Subscribe to expiry events on db 0
+redis-cli SUBSCRIBE __keyevent@0__:expired
+```
+
+## Command reference
+
+| Command | Description |
+|---|---|
+| `SUBSCRIBE channel [channel ...]` | Subscribe to one or more channels |
+| `UNSUBSCRIBE [channel ...]` | Unsubscribe from channels (all if none specified) |
+| `PUBLISH channel message` | Publish a message to a channel |
+| `PSUBSCRIBE pattern [pattern ...]` | Subscribe to channels matching glob patterns |
+| `PUNSUBSCRIBE [pattern ...]` | Unsubscribe from patterns (all if none specified) |
+| `SSUBSCRIBE channel [channel ...]` | Subscribe using sharded pub/sub (cluster-compatible) |
+| `SUNSUBSCRIBE [channel ...]` | Unsubscribe from sharded channels |
+| `SPUBLISH channel message` | Publish using sharded pub/sub (cluster-compatible) |
+| `PUBSUB CHANNELS [pattern]` | List active channels |
+| `PUBSUB NUMSUB [channel ...]` | Get subscriber counts per channel |
+| `PUBSUB NUMPAT` | Get count of active pattern subscriptions |

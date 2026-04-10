@@ -1,0 +1,183 @@
+---
+title: "Cluster Mode Configuration for Dragonfly Deployments"
+description: "Configure Dragonfly cluster mode, including emulated single-node cluster setup, announce IP and port flags, and supported CLUSTER commands."
+---
+
+Dragonfly supports a cluster mode that makes it compatible with Redis Cluster clients and SDKs. Currently, the primary use case is **emulated cluster mode**, which runs on a single Dragonfly node but responds to cluster protocol commands as if it were a full cluster. This allows applications built for Redis Cluster to connect to Dragonfly without code changes.
+
+<Note>Real multi-node cluster mode (`--cluster_mode=yes`) is available for advanced deployments. This page focuses on emulated cluster mode, which is the recommended starting point for most users.</Note>
+
+---
+
+## Cluster mode flag
+
+<ParamField path="cluster_mode" type="string" default="">
+  Selects the cluster operating mode. Accepted values:
+
+  | Value | Description |
+  |-------|-------------|
+  | `` (empty) | Cluster is disabled. `CLUSTER` commands return an error. |
+  | `emulated` | Single-node emulated cluster. All 16,384 hash slots are owned by the single node. |
+  | `yes` | Real cluster mode for multi-node deployments. |
+
+  Passing any other value causes Dragonfly to exit with an error.
+</ParamField>
+
+---
+
+## Starting Dragonfly in emulated cluster mode
+
+```bash
+./dragonfly --cluster_mode=emulated --port 6379
+```
+
+In emulated mode:
+- All 16,384 hash slots (0–16383) are assigned to the single Dragonfly instance.
+- `CLUSTER INFO` reports `cluster_state:ok` and `cluster_size:1`.
+- `CLUSTER NODES` returns a single entry describing this node.
+- `CLUSTER MYID` returns the node's master replication ID (a random string generated at startup, or the value of `--cluster_node_id`).
+- Client libraries that use hash-slot routing continue to work because all slots map to the same node.
+
+<Tip>Emulated cluster mode is useful when you want to adopt a Redis Cluster-compatible client library or migrate from Redis Cluster to a single high-performance Dragonfly node.</Tip>
+
+---
+
+## Announce IP and port flags
+
+When Dragonfly sits behind a load balancer or NAT, the address that cluster commands report to clients may differ from the actual bind address. Use these flags to override what is announced:
+
+<ParamField path="cluster_announce_ip" type="string" default="">
+  IP address that Dragonfly announces to cluster clients in responses to `CLUSTER NODES`, `CLUSTER SLOTS`, and `CLUSTER SHARDS`. When empty, the local bind address of the accepting connection is used.
+</ParamField>
+
+<ParamField path="announce_port" type="number" default="0">
+  Port that Dragonfly announces to cluster clients and to a replication master. When `0`, the value of `--port` is used.
+</ParamField>
+
+Example — a node running behind a NAT with a public IP:
+
+```bash
+./dragonfly \
+  --cluster_mode=emulated \
+  --port 6379 \
+  --cluster_announce_ip=203.0.113.10 \
+  --announce_port=6379
+```
+
+---
+
+## Supported CLUSTER commands
+
+The following `CLUSTER` subcommands are available when cluster mode is enabled (`emulated` or `yes`):
+
+### CLUSTER INFO
+
+Returns a set of key-value pairs describing the cluster state.
+
+```
+CLUSTER INFO
+```
+
+Example output in emulated mode:
+
+```
+cluster_state:ok
+cluster_slots_assigned:16384
+cluster_slots_ok:16384
+cluster_slots_pfail:0
+cluster_slots_fail:0
+cluster_known_nodes:1
+cluster_size:1
+cluster_current_epoch:1
+cluster_my_epoch:1
+cluster_stats_messages_ping_sent:1
+cluster_stats_messages_pong_sent:1
+cluster_stats_messages_sent:1
+cluster_stats_messages_ping_received:1
+cluster_stats_messages_pong_received:1
+cluster_stats_messages_meet_received:0
+cluster_stats_messages_received:1
+```
+
+---
+
+### CLUSTER MYID
+
+Returns the unique identifier of this node.
+
+```
+CLUSTER MYID
+```
+
+In emulated mode, the ID is derived from the master replication ID (a random hex string). You can set a fixed ID with `--cluster_node_id`.
+
+---
+
+### CLUSTER NODES
+
+Returns information about all known nodes in the cluster. In emulated mode, this is a single entry.
+
+```
+CLUSTER NODES
+```
+
+---
+
+### CLUSTER SLOTS
+
+Returns the slot-to-node mapping. In emulated mode, all slots map to the single node.
+
+```
+CLUSTER SLOTS
+```
+
+---
+
+### CLUSTER SHARDS
+
+Returns shard information including slot ranges per shard.
+
+```
+CLUSTER SHARDS
+```
+
+---
+
+### CLUSTER KEYSLOT
+
+Returns the hash slot number for a given key. Useful for debugging key distribution.
+
+```
+CLUSTER KEYSLOT <key>
+```
+
+```
+> CLUSTER KEYSLOT mykey
+(integer) 14687
+```
+
+---
+
+## Emulated mode explained
+
+In Redis Cluster, the keyspace is divided into 16,384 hash slots. Each node owns a subset of those slots. Client libraries compute `CRC16(key) mod 16384` to determine which node to contact.
+
+In Dragonfly's emulated mode, **one node owns all 16,384 slots**. This means:
+
+- Every key hashes to a slot, and every slot maps to the same Dragonfly instance.
+- Cluster-aware clients route requests correctly without any multi-hop redirections.
+- Multi-key operations that span different slots are still supported (no `CROSSSLOT` errors).
+- There is no actual inter-node communication or replication across cluster nodes.
+
+This makes emulated mode ideal for:
+- Migrating workloads from Redis Cluster without changing application code.
+- Using Cluster-aware client libraries with a single Dragonfly node.
+- Testing Cluster compatibility before scaling to a multi-node deployment.
+
+---
+
+## Additional cluster flag
+
+<ParamField path="cluster_node_id" type="string" default="">
+  Sets a fixed node ID within the cluster. Must be unique across all nodes. If empty, the master replication ID (a random string) is used. Setting this flag in emulated mode is not supported and will cause Dragonfly to exit with an error.
+</ParamField>

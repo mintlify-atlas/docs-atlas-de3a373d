@@ -1,0 +1,125 @@
+---
+title: 'Multi-Tenant Namespaces in Dragonfly'
+description: 'Isolate data between tenants on a single Dragonfly instance using namespaces — each user sees only the keys in their assigned namespace.'
+keywords: ['namespaces', 'multi-tenant', 'data isolation', 'ACL', 'dragonfly namespaces', 'saas']
+---
+
+Dragonfly supports namespaces — an experimental feature that provides complete data isolation between users on a single instance. Each namespace is a fully independent keyspace: a user assigned to one namespace cannot read or write keys belonging to another namespace, even accidentally.
+
+<Warning>
+Namespaces are an **experimental feature**. The following limitations apply:
+
+- Replication is not supported for non-default namespaces.
+- RDB save (snapshot) is not supported for non-default namespaces.
+- There is no per-namespace memory or load breakdown yet.
+- The feature may still contain uncovered bugs.
+
+Use namespaces at your own risk and do not rely on them for production workloads without thorough testing.
+</Warning>
+
+## How namespaces work
+
+Every Dragonfly user belongs to exactly one namespace. If no namespace is explicitly assigned, the user is placed in the **default namespace** (identified by an empty string `""`).
+
+Multiple users can share the same namespace, which allows you to create, for example, a read-only user and a read-write user that both access the same data.
+
+When a user authenticates, Dragonfly looks up their namespace and restricts all subsequent commands to that namespace's keyspace. There is no way for a user to escape their assigned namespace or access another one.
+
+Each namespace supports multiple databases, so users can still use `SELECT` to switch between logical databases within their namespace — exactly as they would with a standalone Redis instance.
+
+## Creating a namespace
+
+Namespaces are created implicitly when a user is assigned to one via the `ACL SETUSER` command. Use the `NAMESPACE:<id>` flag to associate a user with a namespace:
+
+<Steps>
+  <Step title="Connect as an admin">
+    Connect to Dragonfly with a user that has `ACL` command access (or use `--requirepass` and authenticate):
+
+    ```bash
+    redis-cli -h 127.0.0.1 -p 6379
+    ```
+  </Step>
+  <Step title="Create a user and assign a namespace">
+    Use `ACL SETUSER` with the `NAMESPACE:<namespace-id>` flag:
+
+    ```bash
+    ACL SETUSER user1 NAMESPACE:tenant-acme ON >secret123 +@all ~*
+    ```
+
+    This creates (or updates) `user1` with:
+    - Password `secret123`
+    - Assigned to namespace `tenant-acme`
+    - All commands allowed (`+@all`)
+    - All keys accessible within their namespace (`~*`)
+  </Step>
+  <Step title="Verify the user">
+    Confirm the user configuration:
+
+    ```bash
+    ACL GETUSER user1
+    ```
+  </Step>
+</Steps>
+
+## Authenticating to a namespace
+
+Users authenticate normally using `AUTH`. Dragonfly resolves the namespace automatically from the user's ACL entry:
+
+```bash
+redis-cli -h 127.0.0.1 -p 6379 -u user1 -a secret123
+```
+
+Or from within a connection:
+
+```bash
+AUTH user1 secret123
+```
+
+After authentication, all commands are scoped to `tenant-acme`. Attempting to access keys in other namespaces is not possible — the user's view of the keyspace is completely isolated.
+
+## Default namespace
+
+Users that are not explicitly assigned a namespace use the default namespace (empty string `""`). This includes:
+
+- The admin user (if using `--requirepass` without ACL rules)
+- Any user created with `ACL SETUSER` without a `NAMESPACE:` flag
+
+The default namespace is the same namespace used before the namespaces feature was introduced. Existing deployments are unaffected — all data remains in the default namespace unless you explicitly migrate users.
+
+## Use cases
+
+<CardGroup cols={2}>
+  <Card title="Multi-tenant SaaS" icon="users">
+    Serve multiple customers from a single Dragonfly instance. Each tenant gets a fully isolated keyspace with no risk of cross-tenant data access.
+  </Card>
+  <Card title="Read-only and read-write users" icon="lock">
+    Create multiple users for the same namespace — one with write access for your application and one read-only for analytics or reporting queries.
+  </Card>
+  <Card title="Environment isolation" icon="layer-group">
+    Run staging and production data on the same instance by assigning each environment to a separate namespace.
+  </Card>
+  <Card title="Simplified key management" icon="key">
+    Eliminate the need for application-enforced key prefixes. Namespace isolation is enforced at the server level, not the application level.
+  </Card>
+</CardGroup>
+
+## Comparison with alternatives
+
+Before namespaces, there were two common patterns for isolating data between users on a single instance:
+
+| Approach | Mechanism | Risk |
+|----------|-----------|------|
+| `SELECT` + database number | Each user selects a different numeric database | Users can forget to `SELECT` and access the wrong database |
+| Key prefixes | Each user prepends a unique string to every key | Prefixes are convention only — not enforced by the server |
+| **Namespaces** | ACL-level assignment, enforced by the server | No accidental cross-tenant access possible |
+
+## Current limitations
+
+<Note>
+These limitations apply to non-default namespaces only. The default namespace is fully supported.
+</Note>
+
+- **Replication**: Replication works only for the default namespace. Non-default namespaces are not replicated to replicas.
+- **RDB snapshots**: The `BGSAVE` command and automated snapshotting apply only to the default namespace. Data in other namespaces is not persisted to disk.
+- **Memory visibility**: There is currently no way to see per-namespace memory usage. The `INFO memory` output reflects total memory across all namespaces.
+- **Namespace removal**: Namespaces cannot be removed at runtime. They persist in memory until the server restarts.

@@ -1,0 +1,322 @@
+---
+title: "Deploy Dragonfly on Kubernetes with Helm"
+description: "Install and configure Dragonfly on Kubernetes using the official Helm chart, with persistent storage, password secrets, and service exposure options."
+---
+
+The official Dragonfly Helm chart deploys Dragonfly as a Kubernetes `Deployment` (or `StatefulSet` when persistence is enabled) with configurable resources, storage, TLS, and Prometheus metrics. The chart is published as an OCI artifact on GitHub Container Registry and requires Kubernetes 1.23 or later.
+
+## Prerequisites
+
+- Kubernetes cluster running version 1.23 or later
+- [Helm](https://helm.sh/docs/intro/install/) 3.x installed
+- `kubectl` configured to point at your cluster
+
+## Installing the chart
+
+<Steps>
+  <Step title="Install Dragonfly">
+    Install the latest release directly from the OCI registry:
+
+    ```bash
+    helm upgrade --install dragonfly \
+      oci://ghcr.io/dragonflydb/dragonfly/helm/dragonfly \
+      --namespace dragonfly \
+      --create-namespace
+    ```
+
+    To pin a specific chart version (recommended for production):
+
+    ```bash
+    VERSION=v1.37.2
+    helm upgrade --install dragonfly \
+      oci://ghcr.io/dragonflydb/dragonfly/helm/dragonfly \
+      --version $VERSION \
+      --namespace dragonfly \
+      --create-namespace
+    ```
+
+    <Note>
+      Available chart versions are listed at [ghcr.io/dragonflydb/dragonfly/helm/dragonfly](https://github.com/dragonflydb/dragonfly/pkgs/container/dragonfly%2Fhelm%2Fdragonfly). The chart version matches the Dragonfly application version.
+    </Note>
+  </Step>
+
+  <Step title="Verify the deployment">
+    Check that the pod is running:
+
+    ```bash
+    kubectl get pods -n dragonfly
+    ```
+
+    Check the service:
+
+    ```bash
+    kubectl get svc -n dragonfly
+    ```
+
+    The default service type is `ClusterIP` on port `6379`.
+  </Step>
+</Steps>
+
+## Helm chart values
+
+The chart's default `values.yaml` provides sensible defaults. Override values with `--set` or a custom `values.yaml` file passed with `-f`.
+
+### Replicas
+
+```yaml
+replicaCount: 1
+```
+
+### Image
+
+```yaml
+image:
+  repository: docker.dragonflydb.io/dragonflydb/dragonfly
+  pullPolicy: IfNotPresent
+  tag: ""   # defaults to the chart appVersion
+```
+
+### Resource requests and limits
+
+By default, no resource requests or limits are set. For production, always specify both:
+
+```yaml
+resources:
+  requests:
+    cpu: "500m"
+    memory: "1Gi"
+  limits:
+    cpu: "4"
+    memory: "8Gi"
+```
+
+<Tip>
+  Dragonfly scales linearly with CPU cores. Avoid setting CPU limits too low — unlike Redis, Dragonfly actively uses all available cores. See [Sizing Dragonfly](/operations/resource-sizing) for guidance.
+</Tip>
+
+### Password authentication
+
+The chart supports loading a password from a Kubernetes `Secret`:
+
+```yaml
+passwordFromSecret:
+  enable: true
+  existingSecret:
+    name: dragonfly-auth
+    key: password
+```
+
+Create the secret before installing:
+
+```bash
+kubectl create secret generic dragonfly-auth \
+  --from-literal=password=yourpassword \
+  --namespace dragonfly
+```
+
+<Warning>
+  If `passwordFromSecret.enable` is `true` and the referenced secret does not exist, the pod will not start.
+</Warning>
+
+Alternatively, pass the password via `extraArgs`:
+
+```yaml
+extraArgs:
+  - "--requirepass=yourpassword"
+```
+
+### Service exposure
+
+The default service type is `ClusterIP`. Change it to `LoadBalancer` for external access:
+
+<Tabs>
+  <Tab title="ClusterIP (default)">
+    ```yaml
+    service:
+      type: ClusterIP
+      port: 6379
+    ```
+
+    Access from within the cluster using the service DNS name:
+    ```
+    dragonfly.dragonfly.svc.cluster.local:6379
+    ```
+  </Tab>
+  <Tab title="LoadBalancer">
+    ```yaml
+    service:
+      type: LoadBalancer
+      port: 6379
+      loadBalancerIP: ""   # set a static IP if your cloud provider supports it
+    ```
+
+    Wait for the external IP to be assigned:
+    ```bash
+    kubectl get svc dragonfly -n dragonfly -w
+    ```
+  </Tab>
+  <Tab title="NodePort">
+    ```yaml
+    service:
+      type: NodePort
+      port: 6379
+    ```
+  </Tab>
+</Tabs>
+
+### Persistent storage
+
+By default, `storage.enabled` is `false` and Dragonfly runs as a `Deployment` without a persistent volume. Enable persistence to deploy as a `StatefulSet` with a `PersistentVolumeClaim`:
+
+```yaml
+storage:
+  enabled: true
+  storageClassName: ""      # leave empty to use the cluster default StorageClass
+  requests: 10Gi
+```
+
+When `storage.enabled: true`, the chart creates a `StatefulSet` with a `volumeClaimTemplate` that mounts a PVC at `/data`. Snapshots are persisted across pod restarts.
+
+<Note>
+  The default `storage.requests` value in the chart is `128Mi`, which is a minimal placeholder. Set this to a value appropriate for your dataset size.
+</Note>
+
+### Extra Dragonfly flags
+
+Pass additional flags to the Dragonfly binary with `extraArgs`:
+
+```yaml
+extraArgs:
+  - "--maxmemory=8gb"
+  - "--cache_mode=true"
+  - "--snapshot_cron=0 * * * *"
+```
+
+### Prometheus metrics
+
+The chart includes a metrics service and optional `ServiceMonitor` for the Prometheus Operator:
+
+```yaml
+serviceMonitor:
+  enabled: true
+  namespace: monitoring        # namespace where Prometheus is deployed
+  interval: 10s
+  scrapeTimeout: 10s
+  labels:
+    release: prometheus        # match your Prometheus selector labels
+```
+
+## Full production values example
+
+```yaml custom-values.yaml
+replicaCount: 1
+
+resources:
+  requests:
+    cpu: "1"
+    memory: "4Gi"
+  limits:
+    cpu: "8"
+    memory: "8Gi"
+
+storage:
+  enabled: true
+  storageClassName: "gp3"
+  requests: 20Gi
+
+passwordFromSecret:
+  enable: true
+  existingSecret:
+    name: dragonfly-auth
+    key: password
+
+extraArgs:
+  - "--maxmemory=7gb"
+  - "--snapshot_cron=0 * * * *"
+
+service:
+  type: ClusterIP
+  port: 6379
+
+serviceMonitor:
+  enabled: true
+  interval: 10s
+```
+
+Install with the custom values file:
+
+```bash
+helm upgrade --install dragonfly \
+  oci://ghcr.io/dragonflydb/dragonfly/helm/dragonfly \
+  --version v1.37.2 \
+  --namespace dragonfly \
+  --create-namespace \
+  -f custom-values.yaml
+```
+
+## Upgrading
+
+To upgrade to a new chart version, run the same `helm upgrade --install` command with the new `--version`:
+
+```bash
+helm upgrade --install dragonfly \
+  oci://ghcr.io/dragonflydb/dragonfly/helm/dragonfly \
+  --version v1.38.0 \
+  --namespace dragonfly \
+  -f custom-values.yaml
+```
+
+Helm performs a rolling update. Kubernetes replaces the pod while keeping the service endpoint available.
+
+## Connecting with redis-cli
+
+### Via port-forward (ClusterIP)
+
+Forward the pod port to your local machine:
+
+```bash
+kubectl port-forward \
+  $(kubectl get pod -n dragonfly -l app.kubernetes.io/name=dragonfly -o jsonpath="{.items[0].metadata.name}") \
+  6379:6379 \
+  -n dragonfly
+```
+
+Then connect locally:
+
+```bash
+redis-cli -h 127.0.0.1 -p 6379
+```
+
+### Via kubectl exec
+
+Run `redis-cli` directly inside the Dragonfly pod:
+
+```bash
+kubectl exec -it \
+  $(kubectl get pod -n dragonfly -l app.kubernetes.io/name=dragonfly -o jsonpath="{.items[0].metadata.name}") \
+  -n dragonfly \
+  -- redis-cli
+```
+
+If you set a password:
+
+```bash
+kubectl exec -it \
+  $(kubectl get pod -n dragonfly -l app.kubernetes.io/name=dragonfly -o jsonpath="{.items[0].metadata.name}") \
+  -n dragonfly \
+  -- redis-cli -a yourpassword
+```
+
+## Uninstalling
+
+```bash
+helm uninstall dragonfly --namespace dragonfly
+```
+
+<Warning>
+  Uninstalling the chart does not delete `PersistentVolumeClaims` created by the `StatefulSet`. Delete them manually if you no longer need the data:
+
+  ```bash
+  kubectl delete pvc -n dragonfly -l app.kubernetes.io/name=dragonfly
+  ```
+</Warning>

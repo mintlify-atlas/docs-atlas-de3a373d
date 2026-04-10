@@ -1,0 +1,113 @@
+---
+title: "How Dragonfly's Shared-Nothing Architecture Works Internally"
+description: "Learn how Dragonfly uses a shared-nothing threading model with fibers and per-shard ownership to scale vertically to millions of requests per second."
+keywords: ['dragonfly', 'architecture', 'shared-nothing', 'threading', 'fibers', 'shards', 'helio', 'io_uring']
+---
+
+Dragonfly is a modern replacement for memory stores like Redis and Memcached. It scales vertically on a single instance to support millions of requests per second by eliminating the mutex-based contention that limits traditional multi-threaded designs. The foundation of that performance is a shared-nothing architecture where each thread owns its data exclusively and communicates only by passing messages.
+
+## Threading model
+
+Dragonfly runs as a single process with multiple threads. The in-memory database is divided into `N` shards, where `N` is less than or equal to the number of threads. Each shard is owned by exactly one thread — no other thread ever touches its data directly.
+
+The same thread that owns a shard can also handle TCP client connections. A thread is not dedicated exclusively to I/O or exclusively to data; it can be responsible for both simultaneously.
+
+<Note>
+Dragonfly is written to be 100% non-blocking. A thread is never blocked waiting on I/O as long as it has pending CPU tasks to execute.
+</Note>
+
+Consider a four-thread process:
+
+- **Threads 1–3** handle incoming client connections (I/O threads).
+- **Threads 2–4** each own and manage one database shard.
+- **Thread 2** divides its CPU time between connection handling and shard operations.
+
+This means shard ownership and connection handling are roles that threads can share, not mutually exclusive assignments.
+
+## Fibers: cooperative multitasking within each thread
+
+Each thread runs multiple fibers — lightweight, cooperatively scheduled execution contexts. Fibers are not OS threads: they share a single OS thread and yield control explicitly rather than being preempted.
+
+Every unit of work that can block on I/O runs inside a fiber:
+
+- A client connection loop runs in a fiber.
+- A snapshot write runs in a fiber.
+- A Lua script execution runs in a fiber.
+
+This is critical. Without fiber-level I/O primitives, a blocking call like `write(fd, buf, 1000000)` or `pthread_mutex_lock(...)` would stall the entire thread. Dragonfly avoids this by using fiber-friendly I/O and synchronization primitives throughout — none of the standard blocking calls appear in hot paths.
+
+<Note>
+Asynchronicity and parallelism are distinct concepts. Each Dragonfly thread is asynchronous on its own, just as Node.js is asynchronous despite being single-threaded. Dragonfly remains responsive to incoming events even during long-running commands like disk saves or Lua script execution.
+</Note>
+
+## The helio library
+
+Fibers in Dragonfly are powered by [Boost.Fibers](https://www.boost.org/doc/libs/release/libs/fiber/doc/html/index.html), but with a custom scheduler provided by the **helio** I/O library. Helio overrides the default Boost.Fibers scheduler to integrate it with the I/O polling loop and enforce the shared-nothing model.
+
+Helio supports two I/O backends:
+
+| Backend | Kernel requirement | Notes |
+|---|---|---|
+| `io_uring` | Linux 5.11+ (recommended) | High-performance async I/O |
+| `epoll` | Linux < 5.11 | Fallback mode |
+
+All I/O, communication, and coordination primitives used by Dragonfly come from helio and Boost.Fibers to ensure they yield the fiber rather than blocking the thread.
+
+## Shared-nothing vs. mutex-based designs
+
+In most multi-threaded server architectures, threads share data and protect it with mutex locks. Under contention, threads queue up waiting to acquire those locks, wasting CPU time and adding latency.
+
+Dragonfly takes a fundamentally different approach: **inter-thread interactions occur only via message passing**. No thread ever accesses another thread's shard data directly. This eliminates the lock contention problem entirely for data operations.
+
+<Note>
+One exception exists: a global atomic sequence counter is used to maintain transaction ordering across shards. This counter is shared by all coordinator entities. In practice, it has not caused measurable performance impact due to other optimizations in the transaction framework.
+</Note>
+
+## The coordinator pattern
+
+When a client issues a command, the connection fiber serving that client acts as a **transaction coordinator**. For a simple `SET key value` command, the coordinator:
+
+1. Computes which shard owns the key: `shard = HASH(key) % N`
+2. Sends a message to that shard's thread.
+3. Blocks the fiber (not the thread) until the shard acknowledges.
+4. Returns the response to the client.
+
+The coordinator never directly reads or writes shard data. It is a virtualization layer that hides all the complexity of talking to multiple shards.
+
+```
+Client → Connection Fiber (Coordinator) → Shard K thread → Response
+```
+
+For multi-key commands like `MSET`, `MGET`, or `BLPOP`, the coordinator fans out messages to all relevant shards in parallel, waits for all acknowledgments, and then assembles the result. The coordinator employs state-of-the-art algorithms to provide atomicity and strict serializability for these operations.
+
+<Note>
+Even when a coordinator fiber happens to reside on the same OS thread as the shard it is targeting, it is conceptually a separate entity and does not access shard data directly.
+</Note>
+
+## Why this achieves vertical scaling
+
+Traditional Redis is single-threaded for command processing. Adding cores does not increase throughput for command execution. Dragonfly's design removes that ceiling:
+
+- **N shards run concurrently** — each shard thread executes independently on its own core.
+- **No cross-thread locking** — there is no global mutex that serializes all operations.
+- **Fiber-based non-blocking I/O** — threads are never idle waiting on network or disk.
+- **Message-passing coordination** — multi-key operations pay only a message-passing cost, not a locking cost.
+
+The result is a system that scales throughput roughly linearly with the number of cores for workloads that distribute across keys.
+
+## Architecture summary
+
+<CardGroup cols={2}>
+  <Card title="Shared-nothing shards" icon="database">
+    Each database shard is owned by exactly one thread. No other thread accesses it directly, eliminating lock contention on data operations.
+  </Card>
+  <Card title="Fiber-based concurrency" icon="layers">
+    Each thread runs multiple cooperative fibers. Blocking I/O yields the fiber, keeping the thread busy with other work.
+  </Card>
+  <Card title="Coordinator pattern" icon="git-branch">
+    Connection fibers act as transaction coordinators, sending messages to shards and waiting for acknowledgments without blocking their thread.
+  </Card>
+  <Card title="helio I/O library" icon="zap">
+    All I/O and synchronization use fiber-friendly primitives from helio, backed by io_uring on Linux 5.11+ or epoll as a fallback.
+  </Card>
+</CardGroup>

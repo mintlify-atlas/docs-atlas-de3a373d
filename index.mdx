@@ -1,97 +1,65 @@
 ---
-title: "Introduction"
-description: "Welcome to the new home for your documentation"
+title: "Dragonfly: World's Most Efficient In-Memory Data Store"
+description: "Dragonfly is a Redis and Memcached-compatible in-memory database delivering 25x more throughput on the same hardware, with no client code changes required."
 ---
 
-## Setting up
+Dragonfly is a modern in-memory data store built for today's multi-core hardware. Fully compatible with Redis and Memcached APIs, it delivers up to **25x more throughput** than Redis on equivalent hardware — with lower latency, better cache hit rates, and up to 80% fewer resources for the same workload.
 
-Get your documentation site up and running in minutes.
-
-<Card
-  title="Start here"
-  icon="rocket"
-  href="/quickstart"
-  horizontal
->
-  Follow our three step quickstart guide.
-</Card>
-
-## Make it yours
-
-Design a docs site that looks great and empowers your users.
-
-<Columns cols={2}>
-  <Card
-    title="Edit locally"
-    icon="pen-to-square"
-    href="/development"
-  >
-    Edit your docs locally and preview them in real time.
+<CardGroup cols={2}>
+  <Card title="Quick Start with Docker" icon="docker" href="/getting-started/docker">
+    Run Dragonfly in seconds using Docker. No configuration required to get started.
   </Card>
-  <Card
-    title="Customize your site"
-    icon="palette"
-    href="/essentials/settings"
-  >
-    Customize the design and colors of your site to match your brand.
+  <Card title="Build from Source" icon="hammer" href="/getting-started/build-from-source">
+    Compile Dragonfly on Linux with full control over build options and modules.
   </Card>
-    <Card
-    title="Set up navigation"
-    icon="map"
-    href="/essentials/navigation"
-  >
-    Organize your docs to help users find what they need and succeed with your product.
+  <Card title="Configuration Reference" icon="sliders" href="/configuration/flags">
+    Explore all flags, startup options, and Dragonfly-specific configuration settings.
   </Card>
-  <Card
-    title="API documentation"
-    icon="terminal"
-    href="/api-reference/introduction"
-  >
-    Auto-generate API documentation from OpenAPI specifications.
+  <Card title="Architecture Overview" icon="sitemap" href="/architecture/overview">
+    Understand the shared-nothing, fiber-based design that enables vertical scaling.
   </Card>
-</Columns>
+</CardGroup>
 
-## Create beautiful pages
+## Why Dragonfly?
 
-Everything you need to create world-class documentation.
+Dragonfly was built from the ground up to take full advantage of modern multi-core servers. Where Redis is bound to a single thread, Dragonfly partitions the keyspace across threads — each owning its data shard — and uses lock-free message passing for multi-key operations.
 
-<Columns cols={2}>
-  <Card
-    title="Write with MDX"
-    icon="pen-fancy"
-    href="/essentials/markdown"
-  >
-    Use MDX to style your docs pages.
+<CardGroup cols={3}>
+  <Card title="25x Throughput" icon="bolt">
+    Crosses 3.8M QPS on a c6gn.16xlarge — 25x more than Redis single-process.
   </Card>
-  <Card
-    title="Code samples"
-    icon="code"
-    href="/essentials/code"
-  >
-    Add sample code to demonstrate how to use your product.
+  <Card title="Drop-in Compatible" icon="plug">
+    Redis RESP2/RESP3 and Memcached protocols. Your existing clients work today.
   </Card>
-  <Card
-    title="Images"
-    icon="image"
-    href="/essentials/images"
-  >
-    Display images and other media.
+  <Card title="Memory Efficient" icon="microchip">
+    30% less memory than Redis at rest. No memory spike during snapshotting.
   </Card>
-  <Card
-    title="Reusable snippets"
-    icon="recycle"
-    href="/essentials/reusable-snippets"
-  >
-    Write once and reuse across your docs.
-  </Card>
-</Columns>
+</CardGroup>
 
-## Need inspiration?
+## Deploy Dragonfly
 
-<Card
-  title="See complete examples"
-  icon="stars"
-  href="https://mintlify.com/customers"
->
-  Browse our showcase of exceptional documentation sites.
-</Card>
+<CardGroup cols={2}>
+  <Card title="Docker Compose" icon="layer-group" href="/operations/docker-compose">
+    Production-ready Docker Compose setup with persistent storage and TLS.
+  </Card>
+  <Card title="Kubernetes with Helm" icon="dharmachakra" href="/operations/kubernetes">
+    Deploy and scale Dragonfly on Kubernetes using the official Helm chart.
+  </Card>
+  <Card title="Backups & Snapshots" icon="floppy-disk" href="/operations/backups">
+    Configure RDB snapshots to disk, AWS S3, or Google Cloud Storage.
+  </Card>
+  <Card title="Monitoring" icon="chart-line" href="/operations/monitoring">
+    Prometheus metrics, Grafana dashboards, and the HTTP admin console.
+  </Card>
+</CardGroup>
+
+## Migrate from Redis or Memcached
+
+<CardGroup cols={2}>
+  <Card title="Migrate from Redis" icon="arrow-right-arrow-left" href="/migration/from-redis">
+    Understand behavioral differences and drop Dragonfly into your Redis stack.
+  </Card>
+  <Card title="Migrate from Memcached" icon="arrow-right-arrow-left" href="/migration/from-memcached">
+    Enable the Memcached-compatible port and switch over with zero code changes.
+  </Card>
+</CardGroup>

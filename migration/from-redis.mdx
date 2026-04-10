@@ -1,0 +1,122 @@
+---
+title: 'Migrate from Redis to Dragonfly'
+description: 'Switch from Redis to Dragonfly with no code changes. Same protocol, same commands — just point your existing Redis clients at Dragonfly.'
+keywords: ['redis migration', 'redis replacement', 'dragonfly redis compatible', 'drop-in replacement']
+---
+
+Dragonfly is a drop-in replacement for Redis. It speaks the same Redis protocol (RESP2/RESP3) and implements the same commands, so your existing Redis clients, libraries, and tooling work without any code changes. You stop Redis, start Dragonfly on the same port, and your application continues to work.
+
+## Migration steps
+
+<Steps>
+  <Step title="Stop Redis">
+    Shut down your Redis instance. If you need to preserve data, export it first with `redis-cli --rdb dump.rdb` or a `BGSAVE`.
+
+    ```bash
+    redis-cli shutdown nosave
+    ```
+  </Step>
+  <Step title="Start Dragonfly on port 6379">
+    Start Dragonfly on the same port Redis was using. Dragonfly accepts the same flags as Redis where applicable.
+
+    ```bash
+    dragonfly --port 6379 --logtostderr
+    ```
+
+    To restore a previously exported RDB snapshot, point Dragonfly at the file:
+
+    ```bash
+    dragonfly --port 6379 --logtostderr --dir /path/to/data --dbfilename dump.rdb
+    ```
+  </Step>
+  <Step title="Point your clients at Dragonfly">
+    No code changes required. Update your connection string only if the host or port changed. Your existing Redis client library connects to Dragonfly identically to how it connected to Redis.
+
+    ```bash
+    # Verify the connection
+    redis-cli -h 127.0.0.1 -p 6379 ping
+    # PONG
+    ```
+  </Step>
+  <Step title="Validate your workload">
+    Run your application's test suite against Dragonfly. Dragonfly implements approximately 190 Redis commands. If your application uses a command that is not yet implemented, Dragonfly returns an error for that specific command.
+
+    Check the [Dragonfly Command Reference](https://dragonflydb.io/docs/category/command-reference) for the full list of supported commands.
+  </Step>
+</Steps>
+
+## Known differences from Redis
+
+Dragonfly is highly compatible with Redis, but there are a small number of behavioral differences to be aware of before migrating.
+
+### String sizes and indices
+
+String values are limited to **256 MB**. Indices used in commands such as `GETRANGE` and `SETRANGE` must be signed 32-bit integers in the range `[-2147483647, 2147483648]`.
+
+### SORT command locale
+
+The `SORT` command does not take any locale into account when ordering results. If your application relies on locale-sensitive string ordering from `SORT`, results may differ.
+
+### Expiration limits
+
+<Warning>
+Expirations are limited to **8 years**. For commands with millisecond precision such as `PEXPIRE` or `PSETEX`, expiration deadlines greater than 2^28 ms (~3.1 days) are quietly rounded to the nearest second. The rounding error is less than 0.001% and is negligible for most use cases, but if your application sets precise millisecond TTLs beyond that threshold, behavior will differ slightly from Redis.
+</Warning>
+
+### Lua version
+
+<Warning>
+Dragonfly uses **Lua 5.4.4** (released 2022), whereas Redis ships an older embedded Lua without integer support. Dragonfly's Lua supports native integers. Scripts that rely on Redis's older Lua behavior — for example, scripts that depend on floating-point representation of all numbers — may behave differently.
+</Warning>
+
+### Command coverage
+
+Dragonfly implements approximately **190 Redis commands**, which covers the vast majority of real-world workloads. It is roughly equivalent to the Redis 5.0 API. If your application uses a command that is not implemented, Dragonfly returns an error for that command only. You can check coverage and request missing commands on the [Dragonfly GitHub Issues](https://github.com/dragonflydb/dragonfly/issues) page.
+
+## Performance comparison
+
+Benchmarks were run using `memtier_benchmark` on AWS instances. Results show Dragonfly performing comparably to Redis on a single-core instance (`m5.large`), and pulling ahead significantly as core count increases.
+
+### m5.large (single-core comparable)
+
+| Operation | Redis | Dragonfly |
+|-----------|-------|-----------|
+| SET — QPS | 159K | 173K |
+| SET — P99 latency | 0.82ms | 0.9ms |
+| SET — P99.9 latency | 1.16ms | 1.26ms |
+| GET — QPS | 194K | 191K |
+| GET — P99 latency | 0.65ms | 0.8ms |
+| GET — P99.9 latency | 0.8ms | 0.95ms |
+
+### m5.xlarge (multi-core, gap starts growing)
+
+| Operation | Redis | Dragonfly |
+|-----------|-------|-----------|
+| SET — QPS | 190K | 279K |
+| SET — P99 latency | 0.97ms | 1.48ms |
+| SET — P99.9 latency | 2.45ms | 1.95ms |
+| GET — QPS | 220K | 305K |
+| GET — P99 latency | 0.8ms | 0.87ms |
+| GET — P99.9 latency | 0.98ms | 1.03ms |
+
+### c6gn.16xlarge (network-optimized, peak throughput)
+
+On the most network-capable instance, Dragonfly delivers a **25x increase in throughput** compared to Redis single-process, crossing **3.8M QPS**.
+
+Dragonfly's 99th percentile latency at peak throughput:
+
+| Operation | r6g | c6gn | c7g |
+|-----------|-----|------|-----|
+| SET | 0.8ms | 1ms | 1ms |
+| GET | 0.9ms | 0.9ms | 0.8ms |
+| SETEX | 0.9ms | 1.1ms | 1.3ms |
+
+In pipeline mode (`--pipeline=30`), Dragonfly reaches **10M QPS** for SET and **15M QPS** for GET.
+
+<Note>
+All benchmarks were performed with `memtier_benchmark` on AWS, with the load generator running on a separate `c6gn.16xlarge` instance in the same availability zone. The number of threads was tuned per server and instance type.
+</Note>
+
+## Memory efficiency
+
+Dragonfly is approximately **30% more memory-efficient** than Redis in the idle state. During snapshotting (`BGSAVE`), Redis memory usage can spike to nearly 3x that of Dragonfly, while Dragonfly shows no visible increase in memory use during the snapshot phase.

@@ -1,0 +1,117 @@
+{
+  "projectType": "infrastructure",
+  "projectName": "Dragonfly",
+  "projectDescription": "A high-performance, Redis and Memcached-compatible in-memory data store that delivers up to 25x more throughput through a shared-nothing, multi-threaded architecture.",
+  "theme": "aspen",
+  "primaryColor": "#7c7c7c",
+  "lightColor": "#0c0c0c",
+  "darkColor": "#c8c8c8",
+  "navigation": {
+    "tabs": [
+      {
+        "tab": "Documentation",
+        "groups": [
+          {
+            "group": "Get Started",
+            "pages": [
+              "introduction",
+              "getting-started/docker",
+              "getting-started/build-from-source"
+            ]
+          },
+          {
+            "group": "Configuration",
+            "pages": [
+              "configuration/flags",
+              "configuration/tls",
+              "configuration/acl",
+              "configuration/cluster"
+            ]
+          },
+          {
+            "group": "Architecture",
+            "pages": [
+              "architecture/overview",
+              "architecture/transactions",
+              "architecture/dashtable",
+              "architecture/pub-sub"
+            ]
+          },
+          {
+            "group": "Migration",
+            "pages": [
+              "migration/from-redis",
+              "migration/from-memcached"
+            ]
+          }
+        ]
+      },
+      {
+        "tab": "Operations",
+        "groups": [
+          {
+            "group": "Deployment",
+            "pages": [
+              "operations/docker-compose",
+              "operations/kubernetes",
+              "operations/resource-sizing"
+            ]
+          },
+          {
+            "group": "Data Management",
+            "pages": [
+              "operations/backups",
+              "operations/replication",
+              "operations/tiered-storage"
+            ]
+          },
+          {
+            "group": "Monitoring & Administration",
+            "pages": [
+              "operations/monitoring",
+              "operations/namespaces",
+              "operations/faq"
+            ]
+          }
+        ]
+      }
+    ]
+  },
+  "keyFeatures": [
+    "25x more throughput than Redis on comparable hardware",
+    "Full Redis and Memcached API compatibility — zero code changes needed",
+    "Shared-nothing multi-threaded architecture with fiber-based concurrency",
+    "Novel DashTable hash structure for superior memory efficiency",
+    "Fork-less snapshotting algorithm (no memory spike during backups)",
+    "Tiered storage support for datasets larger than RAM",
+    "Full-text search module built-in",
+    "Pub/Sub with lock-free publish path via RCU",
+    "Atomic multi-key transactions with strict serializability",
+    "Prometheus-compatible metrics and HTTP admin console",
+    "Kubernetes Helm chart and Docker support",
+    "Cluster mode (emulated) for horizontal scaling",
+    "Multi-tenancy via experimental Namespaces"
+  ],
+  "publicApiSurface": [
+    "Redis RESP2/RESP3 protocol (port 6379)",
+    "Memcached protocol (memcached_port flag)",
+    "HTTP admin console (port 6379/http)",
+    "Prometheus metrics endpoint (:6379/metrics)",
+    "String commands: SET, GET, MSET, MGET, SETEX, PSETEX, GETRANGE, SETRANGE, INCR, DECR",
+    "Hash commands: HSET, HGET, HMSET, HMGET, HGETALL, HDEL, HLEN",
+    "List commands: LPUSH, RPUSH, LPOP, RPOP, LRANGE, LLEN, BLPOP",
+    "Set commands: SADD, SMEMBERS, SREM, SUNION, SINTER, SDIFF",
+    "Sorted Set commands: ZADD, ZRANGE, ZRANK, ZSCORE, ZREM, ZUNIONSTORE",
+    "Key commands: DEL, EXISTS, EXPIRE, TTL, KEYS, SCAN, TYPE, RENAME",
+    "Pub/Sub commands: SUBSCRIBE, PUBLISH, PSUBSCRIBE, UNSUBSCRIBE, SPUBLISH",
+    "Stream commands: XADD, XREAD, XRANGE, XLEN, XGROUP",
+    "Scripting: EVAL, EVALSHA, SCRIPT LOAD (Lua 5.4.4)",
+    "Server commands: INFO, CONFIG, DEBUG, BGSAVE, BGREWRITEAOF",
+    "JSON commands (extension): JSON.SET, JSON.GET, JSON.DEL, JSON.ARRAPPEND",
+    "Search commands (extension): FT.CREATE, FT.SEARCH, FT.ADD",
+    "HLL commands (extension): PFADD, PFCOUNT, PFMERGE",
+    "Bloom filter commands (extension): BF.ADD, BF.EXISTS, BF.RESERVE",
+    "Geo commands: GEOADD, GEODIST, GEOPOS, GEORADIUS",
+    "--requirepass, --maxmemory, --cache_mode, --snapshot_cron, --cluster_mode CLI flags"
+  ]
+}

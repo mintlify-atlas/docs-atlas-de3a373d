@@ -1,0 +1,113 @@
+---
+title: "Atomic Multi-Key Transactions in Dragonfly Explained"
+description: "Understand how Dragonfly provides strict serializability for multi-key commands, MULTI/EXEC blocks, and Lua scripts using the VLL algorithm."
+keywords: ['dragonfly', 'transactions', 'serializability', 'VLL', 'MULTI', 'EXEC', 'lua', 'atomic', 'multi-key']
+---
+
+Dragonfly provides strict serializability for all operations — including multi-key commands, `MULTI`/`EXEC` transaction blocks, and Lua scripts — across its shared-nothing, multi-threaded architecture. This document explains the definitions, the transaction lifecycle, and the optimizations that make this practical.
+
+## Serializability vs. strict serializability
+
+These two terms are often confused. Dragonfly targets the stronger guarantee.
+
+**Serializability** is an isolation level for database transactions. It guarantees that the result of executing multiple transactions in parallel is equivalent to some serial execution of those same transactions — but it does not constrain _which_ serial order is chosen. A transaction that started later might appear to have executed first in the equivalent serial order.
+
+**Strict serializability** adds a real-time ordering constraint. If operation A completes before operation B begins, then A must appear before B in the serialization order. This is the combination of serializability and linearizability. It is what single-threaded Redis provides naturally, because all operations execute sequentially in one thread.
+
+<Note>
+Single-key operations in Dragonfly are already strictly serializable without any coordination overhead. Because each shard thread processes its own keys sequentially, operations on a single key naturally have a total order. The coordination complexity arises only for operations that span multiple keys across multiple shards.
+</Note>
+
+## Transaction coordination
+
+Transactions in Dragonfly are orchestrated by a **coordination layer**. In practice, a client connection instance takes on the role of coordinator each time it drives a command to completion. The algorithm is based on the [VLL (Virtual Lock Layers) paper](https://www.cs.umd.edu/~abadi/papers/vldbj-vll.pdf).
+
+Because the shared-nothing architecture prevents the coordinator from accessing shard data directly, it communicates with shards exclusively by sending messages and waiting for acknowledgments. Each round-trip is called a **message hop** or simply a **hop**.
+
+Only the coordinator fiber is blocked during a hop — its OS thread continues executing other fibers, such as handling other connections or processing shard-local operations.
+
+## Transaction lifecycle
+
+Every transaction follows the same three-phase lifecycle: **Schedule**, **Execute**, and **Finish**.
+
+<Steps>
+  <Step title="Schedule">
+    The coordinator sends a scheduling message to every shard that owns a key touched by the command. Each shard receives the set of keys it is responsible for along with a globally unique sequence number.
+
+    Each shard adds the transaction to its local transaction queue (`tx-queue`) ordered by sequence number. It also marks the transaction's keys with **intent locks** — counters that record how many pending transactions plan to read or modify each key. These do not block execution; they are used for optimizations.
+
+    A global atomic integer provides the sequence counter shared by all coordinators. If a shard detects that it received transactions out of the globally consistent order (which can happen when two coordinators race), it rejects the scheduling request. The coordinator then reverts the partial schedule and retries with a new sequence number. In practice, retry rates are low.
+
+    Once all shards acknowledge the scheduling message, the transaction has entered the execution phase. From this point it never rolls back.
+  </Step>
+  <Step title="Execute">
+    The coordinator sends execution messages to all relevant shards. Each command is decomposed into one or more **micro-ops**, and each micro-op corresponds to one hop.
+
+    Simple commands like `MSET` use a single micro-op that runs in parallel across all involved shards. More complex commands like `RENAME` require multiple micro-ops: a first hop to read data from both keys, and a second hop to write the result.
+
+    After each hop, the coordinator waits for all shards to respond before sending the next. Each shard always executes the transaction at the **head of its tx-queue**, maintaining the ordering guarantees established during scheduling.
+
+    The coordinator specifies in each execution message whether this hop is the final one, so shards know when to perform cleanup.
+  </Step>
+  <Step title="Finish">
+    On the final execution hop, each shard removes the transaction from its tx-queue, releases the intent locks on its keys, and allows the next transaction in the queue to proceed. The coordinator receives the final acknowledgments and returns the result to the client.
+  </Step>
+</Steps>
+
+## Single-key optimization
+
+For commands that touch only one key, Dragonfly takes a fast path: the transaction is scheduled and executed in a single hop on a single shard. There is no need for a multi-shard coordination round. The coordinator sends one message, receives one response, and returns.
+
+## MULTI/EXEC and Lua scripts
+
+Redis `MULTI`/`EXEC` transaction blocks and Lua scripts are modeled as **multi-transactions** in Dragonfly — a series of consecutive commands executed within a single transaction object, without rescheduling between each command.
+
+Dragonfly supports three modes for multi-transactions, each with different atomicity and throughput trade-offs:
+
+<Tabs>
+  <Tab title="Lock ahead (default)">
+    The transaction is scheduled on all keys used by all commands in the block upfront, before any command executes. Commands then run as a series of consecutive hops within the same scheduled transaction.
+
+    This mode provides full atomicity. It is the default for `MULTI`/`EXEC` blocks and for Lua scripts whose key access patterns are known in advance.
+  </Tab>
+  <Tab title="Global">
+    The transaction is scheduled globally — it blocks all other transactions across all shards until it completes. This is required for commands that access keys not declared in advance (such as Lua scripts that call `redis.call` with dynamic keys) or for commands like `MOVE` that operate globally.
+
+    This mode severely reduces throughput and should be avoided when possible.
+  </Tab>
+  <Tab title="Non-atomic">
+    Each command in the block is executed as a separate independent transaction. This provides no atomicity guarantees between commands but greatly improves throughput under key contention, because locks are held only for the duration of each individual command.
+
+    This mode is useful for Lua scripts where atomicity is not required.
+  </Tab>
+</Tabs>
+
+## Command squashing
+
+Executing a long sequence of commands one hop at a time is expensive: each hop incurs coordination overhead, and sequential hops make no use of Dragonfly's multi-core design.
+
+Command squashing addresses this by identifying consecutive runs of **single-shard commands** within a multi-transaction and batching them into a single hop:
+
+1. Commands are separated by their target shard.
+2. Commands accessing different shards can run in parallel.
+3. Commands accessing the same shard are executed sequentially within that shard's hop callback, preserving their relative order.
+
+The result is that a long sequence of single-shard commands requires only one hop instead of one per command, and all shards process their batches in parallel.
+
+## Blocking commands
+
+Commands like `BLPOP` add another dimension of complexity. They must observe multiple keys simultaneously — across potentially multiple shards — to determine which non-empty list to pop from, and must block and wait if all lists are empty.
+
+<Note>
+For a single-threaded Redis, ordering is trivial: the main thread's execution order is the total order. In Dragonfly's multi-shard design, no natural total order exists across shards. Dragonfly solves this for BLPOP by taking an atomic lock on all relevant keys during the non-blocking check, and by relying on multi-transaction barriers to ensure that a transaction pushing to multiple keys completes fully before a blocked BLPOP can observe the result.
+</Note>
+
+When `BLPOP` is called from within a `MULTI`/`EXEC` block, its blocking behavior is disabled and it returns the timed-out response immediately if no element is available.
+
+## VLL algorithm properties
+
+The VLL algorithm guarantees:
+
+- **Progress** — once a transaction is successfully scheduled, it will always make progress through its execution hops. There are no deadlocks after the scheduling phase.
+- **Strict serializability** — the global sequence counter induces a total order on all transactions. Shards execute transactions in that order, ensuring that the combined result is consistent with a single sequential execution in real-time order.
+- **Low contention** — intent locks express future intent without blocking current operations, allowing Dragonfly to pipeline and overlap transactions aggressively.

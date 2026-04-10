@@ -1,0 +1,147 @@
+---
+title: 'Get Started with Dragonfly Using Docker'
+description: 'Run a Dragonfly in-memory data store instance locally in under a minute using Docker, then connect with redis-cli or your browser.'
+keywords: ['dragonfly', 'docker', 'quickstart', 'redis', 'getting started']
+---
+
+The fastest way to run Dragonfly is with Docker. Dragonfly's official image is hosted at `docker.dragonflydb.io/dragonflydb/dragonfly`. Once running, the server accepts both Redis protocol and HTTP connections on the same port — no additional configuration required.
+
+## Prerequisites
+
+Install [Docker](https://docs.docker.com/get-docker/) before continuing.
+
+## Run with Docker
+
+<Steps>
+  <Step title="Pull and run the Dragonfly image">
+    The run command differs slightly between Linux and macOS due to Docker networking behavior.
+
+    <Tabs>
+      <Tab title="Linux">
+        On Linux, use `--network=host` to avoid Docker NAT overhead and get the best performance:
+
+        ```bash
+        docker run --network=host --ulimit memlock=-1 docker.dragonflydb.io/dragonflydb/dragonfly
+        ```
+      </Tab>
+      <Tab title="macOS">
+        `--network=host` does not work as expected on macOS. Use port mapping instead:
+
+        ```bash
+        docker run -p 6379:6379 --ulimit memlock=-1 docker.dragonflydb.io/dragonflydb/dragonfly
+        ```
+      </Tab>
+    </Tabs>
+
+    <Note>
+      On some configurations, adding `--privileged` to the `docker run` command can resolve initialization errors related to `memlock` or `io_uring` setup.
+    </Note>
+
+    Dragonfly is now running and listening on port `6379`. It answers to both Redis protocol and HTTP requests out of the box.
+  </Step>
+
+  <Step title="Connect with redis-cli">
+    From a new terminal, connect using `redis-cli`:
+
+    ```bash
+    redis-cli
+    ```
+
+    Run a few commands to verify connectivity:
+
+    ```
+    127.0.0.1:6379> set hello world
+    OK
+    127.0.0.1:6379> keys *
+    1) "hello"
+    127.0.0.1:6379> get hello
+    "world"
+    ```
+  </Step>
+
+  <Step title="Access the HTTP console">
+    Open a browser and navigate to `http://localhost:6379`. Dragonfly automatically detects whether an incoming connection is Redis protocol or HTTP, so both work on the same port.
+
+    To view Prometheus-compatible metrics, visit:
+
+    ```
+    http://localhost:6379/metrics
+    ```
+
+    <Warning>
+      The HTTP console is intended for use within a trusted network. If you expose port 6379 externally, disable the console with `--noprimary_port_http_enabled`.
+    </Warning>
+  </Step>
+</Steps>
+
+## Run with Docker Compose
+
+Docker Compose is a convenient way to manage Dragonfly alongside other services, or to persist data across container restarts using a named volume.
+
+<Steps>
+  <Step title="Download the official Docker Compose file">
+    ```bash
+    wget https://raw.githubusercontent.com/dragonflydb/dragonfly/main/contrib/docker/docker-compose.yml
+    ```
+
+    The file contains:
+
+    ```yaml docker-compose.yml
+    services:
+      dragonfly:
+        image: 'docker.dragonflydb.io/dragonflydb/dragonfly'
+        ulimits:
+          memlock: -1
+        ports:
+          - "6379:6379"
+        # For better performance, consider `host` mode instead `port` to avoid docker NAT.
+        # `host` mode is NOT currently supported in Swarm Mode.
+        # https://docs.docker.com/compose/compose-file/compose-file-v3/#network_mode
+        # network_mode: "host"
+        volumes:
+          - dragonflydata:/data
+    volumes:
+      dragonflydata:
+    ```
+  </Step>
+
+  <Step title="Start the Dragonfly container">
+    ```bash
+    docker compose up -d
+    ```
+
+    Confirm the container is running:
+
+    ```bash
+    docker ps | grep dragonfly
+    ```
+  </Step>
+
+  <Step title="Connect with redis-cli">
+    ```bash
+    redis-cli
+    ```
+
+    ```
+    127.0.0.1:6379> set hello world
+    OK
+    127.0.0.1:6379> get hello
+    "world"
+    ```
+  </Step>
+</Steps>
+
+<Tip>
+  For production-like performance testing with Docker Compose, switch to `network_mode: "host"` in the Compose file. The default port-mapping mode adds Docker NAT overhead on every request.
+</Tip>
+
+## Next steps
+
+<CardGroup cols={2}>
+  <Card title="Build from source" icon="hammer" href="/getting-started/build-from-source">
+    Compile Dragonfly directly on Linux or FreeBSD for full control over build options.
+  </Card>
+  <Card title="Configuration and flags" icon="sliders" href="/configuration/flags">
+    Set passwords, memory limits, snapshot schedules, and other runtime options.
+  </Card>
+</CardGroup>

@@ -1,0 +1,175 @@
+---
+title: "Sizing Dragonfly: CPU, Memory, and Instance Selection"
+description: "Choose the right instance size and configuration for Dragonfly based on your dataset, throughput requirements, and benchmark data from AWS instance types."
+---
+
+Dragonfly's shared-nothing, multi-threaded architecture means its resource model differs significantly from Redis. Redis is effectively single-threaded for command processing, capping out on a single core. Dragonfly partitions the keyspace across all available CPU threads, so throughput scales linearly with core count. This has direct consequences for how you size instances and set memory limits.
+
+## How Dragonfly uses CPU
+
+Dragonfly uses all available CPU cores by default. Each thread owns a shard of the keyspace and processes commands for its keys independently. There is no global lock contention on the data path.
+
+When you move from a smaller instance to a larger one, Dragonfly's throughput grows proportionally. Redis does not — its single-process architecture means it saturates one core regardless of how many are available on the host.
+
+Benchmark data from the Dragonfly README shows this effect across AWS instance types:
+
+| Instance | Redis QPS (SET) | Dragonfly QPS (SET) |
+|---|---|---|
+| m5.large (2 vCPU) | 159K | 173K |
+| m5.xlarge (4 vCPU) | 190K | 279K |
+| c6gn.16xlarge (64 vCPU) | ~150K | **3,844K** |
+
+On `c6gn.16xlarge`, Dragonfly delivers **25x more throughput** than Redis single-process, crossing 3.8M QPS for SET operations. In pipeline mode (`--pipeline=30`), Dragonfly reaches 10M QPS for SET and 15M QPS for GET.
+
+<Note>
+  Dragonfly auto-detects the number of available CPUs at startup and spawns the appropriate number of threads. No manual thread count configuration is required in most cases.
+</Note>
+
+## Memory efficiency
+
+Dragonfly uses approximately **30% less memory than Redis** for the same dataset. This is due to its DashTable hash structure, which is more memory-efficient than the Redis dictionary.
+
+The larger advantage appears during snapshotting. Redis uses a `fork()`-based approach to create a consistent snapshot, which causes copy-on-write memory duplication — Redis memory use can temporarily spike to nearly **3x** normal during a `BGSAVE`. Dragonfly uses a fork-less snapshotting algorithm and shows no measurable memory increase during snapshot.
+
+This has practical implications for sizing:
+
+- With Redis, you need enough headroom for a 2–3x memory spike during backup windows
+- With Dragonfly, you can size for your working dataset without snapshot overhead
+
+## Setting maxmemory
+
+The `--maxmemory` flag limits the memory Dragonfly will use for data. A value of `0` (the default) causes Dragonfly to auto-detect available memory.
+
+For production deployments, set an explicit limit:
+
+```bash
+dragonfly --maxmemory=12gb
+```
+
+In Docker Compose:
+
+```yaml
+command: dragonfly --maxmemory=12gb
+```
+
+In Kubernetes via `extraArgs`:
+
+```yaml
+extraArgs:
+  - "--maxmemory=12gb"
+```
+
+<Tip>
+  Set `maxmemory` to roughly 75–80% of the instance's total RAM. This leaves headroom for the OS, connection buffers, and Dragonfly's own internal overhead (thread stacks, connection state, etc.).
+</Tip>
+
+When `maxmemory` is reached, Dragonfly respects standard Redis eviction policy behavior. Enable cache mode (`--cache_mode=true`) to automatically evict keys using Dragonfly's adaptive caching algorithm, which achieves higher hit rates than LRU or LFU with zero memory overhead.
+
+## Instance recommendations by workload size
+
+<AccordionGroup>
+  <Accordion title="Small workload — dataset under 8 GB">
+    Any instance with 4 or more vCPUs works well. Dragonfly will outperform Redis here even on modest hardware due to its more efficient data structures.
+
+    **Example instances**: AWS `m5.xlarge` (4 vCPU, 16 GB), `m6g.xlarge` (4 vCPU, 16 GB)
+
+    **Suggested configuration**:
+    ```bash
+    dragonfly --maxmemory=6gb
+    ```
+
+    On `m5.xlarge`, Dragonfly reaches 279K QPS for SET and 305K QPS for GET — 47% and 39% more than Redis respectively on the same hardware.
+  </Accordion>
+
+  <Accordion title="Medium workload — dataset 8–64 GB">
+    Dragonfly's multi-core advantage becomes pronounced here. Use instances with 8–32 vCPUs. A single Dragonfly instance can replace a Redis cluster at this scale.
+
+    **Example instances**: AWS `m5.4xlarge` (16 vCPU, 64 GB), `r6g.4xlarge` (16 vCPU, 128 GB), `m6g.8xlarge` (32 vCPU, 128 GB)
+
+    **Suggested configuration**:
+    ```bash
+    dragonfly --maxmemory=48gb
+    ```
+
+    <Note>
+      For memory-bound workloads (large values, high hit rates required), prefer memory-optimized instances (r-family on AWS) over compute-optimized ones.
+    </Note>
+  </Accordion>
+
+  <Accordion title="Large workload — dataset 64 GB and above">
+    Dragonfly scales linearly to 64+ vCPU instances. This is where the gap over Redis is largest — Redis cannot use additional cores, while Dragonfly continues to increase throughput.
+
+    **Example instances**: AWS `c6gn.16xlarge` (64 vCPU, 128 GB), `r6g.16xlarge` (64 vCPU, 512 GB)
+
+    **Benchmark reference**: On `c6gn.16xlarge`, Dragonfly achieved 3,844K QPS for SET and 3,717K QPS for GET at P99 latency under 1ms.
+
+    **Suggested configuration**:
+    ```bash
+    dragonfly --maxmemory=96gb --snapshot_cron="0 * * * *"
+    ```
+
+    At this scale, a single Dragonfly instance replaces what would require a multi-shard Redis Cluster. This significantly reduces operational complexity.
+  </Accordion>
+</AccordionGroup>
+
+## Benchmark reference
+
+All benchmarks below used `memtier_benchmark` from a separate load-test instance in the same AWS availability zone.
+
+### SET benchmark (m5.large — 2 vCPU)
+
+Workload: `memtier_benchmark -c 20 --test-time 100 -t 4 -d 256 --distinct-client-seed`
+
+| Server | QPS | P99 latency | P99.9 latency |
+|--------|-----|-------------|---------------|
+| Redis | 159K | 0.82ms | 1.16ms |
+| Dragonfly | 173K | 0.9ms | 1.26ms |
+
+### SET benchmark (m5.xlarge — 4 vCPU)
+
+Workload: `memtier_benchmark -c 20 --test-time 100 -t 6 -d 256 --distinct-client-seed`
+
+| Server | QPS | P99 latency | P99.9 latency |
+|--------|-----|-------------|---------------|
+| Redis | 190K | 0.97ms | 2.45ms |
+| Dragonfly | 279K | 1.48ms | 1.95ms |
+
+### Peak throughput (c6gn.16xlarge — 64 vCPU)
+
+| Operation | Dragonfly QPS | P99 latency |
+|-----------|---------------|-------------|
+| SET | 3,844K | 0.9ms |
+| GET | 3,717K | 1ms |
+| Pipeline SET (depth 30) | ~10,000K | — |
+| Pipeline GET (depth 30) | ~15,000K | — |
+
+## Tiered storage
+
+For datasets that exceed available RAM, Dragonfly supports tiered storage — keeping hot data in memory and spilling cold data to NVMe SSDs. This allows you to use a smaller, cheaper instance while still holding a large dataset.
+
+Tiered storage is appropriate when:
+
+- Your dataset is significantly larger than available RAM (e.g., 500 GB dataset on a 128 GB instance)
+- Your access pattern has a clear hot/cold split (most traffic hits a subset of keys)
+- You are using NVMe SSDs (not network-attached storage — latency is too high)
+
+Enable tiered storage with the `--tiered_prefix` flag pointing to an NVMe mount:
+
+```bash
+dragonfly --tiered_prefix=/nvme/data/df
+```
+
+<Warning>
+  Tiered storage is not a substitute for RAM when your working set (frequently accessed keys) is large. If the majority of your requests hit cold keys on disk, latency will increase. Profile your access pattern before enabling tiered storage.
+</Warning>
+
+See the [Tiered Storage](/operations/tiered-storage) page for full configuration details.
+
+## Summary
+
+| Workload | Dataset size | Recommended vCPU | Recommended RAM | Notes |
+|----------|-------------|-------------------|-----------------|-------|
+| Small | &lt; 8 GB | 4+ | 16 GB | Any general-purpose instance |
+| Medium | 8–64 GB | 8–32 | 32–128 GB | Memory-optimized if hit rate matters |
+| Large | 64 GB+ | 64+ | 128–512 GB | Linear scaling; replaces Redis Cluster |
+| Tiered | &gt; RAM | 8+ | Per hot set size | NVMe required |

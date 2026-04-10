@@ -1,0 +1,173 @@
+---
+title: "Enabling TLS Encryption for Dragonfly Client Connections"
+description: "Step-by-step guide to configuring TLS for Dragonfly, including certificate generation, server flags, and connecting clients securely."
+---
+
+Dragonfly supports TLS encryption for all client connections on the main port. Enabling TLS requires a private key and, optionally, a certificate file. This page covers generating self-signed certificates for development, the full set of TLS flags, and how to connect using `redis-cli`.
+
+<Note>TLS support must be compiled into the Dragonfly binary. Official release builds include TLS. If you are building from source, ensure OpenSSL is available and the build is not configured with `WITH_TLS=OFF`.</Note>
+
+## Generating a self-signed certificate
+
+For development and testing, you can generate a self-signed certificate and key with OpenSSL:
+
+```bash
+# Generate a 2048-bit RSA private key
+openssl genrsa -out server.key 2048
+
+# Generate a self-signed certificate valid for 365 days
+openssl req -new -x509 \
+  -key server.key \
+  -out server.cert \
+  -days 365 \
+  -subj "/CN=dragonfly"
+```
+
+This produces two files:
+- `server.key` — the private key
+- `server.cert` — the self-signed certificate
+
+For a production deployment, replace these with certificates signed by a trusted Certificate Authority (CA).
+
+---
+
+## Starting Dragonfly with TLS
+
+Pass the `--tls`, `--tls_key_file`, and `--tls_cert_file` flags at startup:
+
+```bash
+./dragonfly \
+  --tls \
+  --tls_key_file=/path/to/server.key \
+  --tls_cert_file=/path/to/server.cert \
+  --port 6380
+```
+
+<Warning>The `--tls_key_file` flag is required when `--tls` is enabled. Dragonfly will refuse to start if the key file is missing or unreadable.</Warning>
+
+---
+
+## TLS flags reference
+
+<ParamField path="tls" type="boolean" default="false">
+  Enables TLS on the main listener port. Must be combined with at least `--tls_key_file`.
+</ParamField>
+
+<ParamField path="tls_key_file" type="string" default="">
+  Path to the PEM-encoded private key file. Required when `--tls` is enabled.
+</ParamField>
+
+<ParamField path="tls_cert_file" type="string" default="">
+  Path to the PEM-encoded certificate (or certificate chain) file. When provided, clients that use `redis-cli --tls` require this cert to be trusted (or `--insecure` for self-signed certs).
+</ParamField>
+
+<ParamField path="tls_ca_cert_file" type="string" default="">
+  Path to a CA-signed certificate used to verify client certificates. When set together with `--tls_ca_cert_dir`, Dragonfly requires mutual TLS (mTLS): clients must present a valid certificate signed by this CA.
+</ParamField>
+
+<ParamField path="tls_ca_cert_dir" type="string" default="">
+  Directory containing CA-signed certificates for client verification. Must be prepared with `c_rehash` before use. See the [OpenSSL c_rehash documentation](https://www.openssl.org/docs/man3.0/man1/c_rehash.html) for details.
+</ParamField>
+
+<ParamField path="tls_ciphers" type="string" default="DEFAULT:!MEDIUM">
+  OpenSSL cipher list string for TLS 1.2 connections.
+</ParamField>
+
+<ParamField path="tls_cipher_suites" type="string" default="">
+  OpenSSL cipher suites string for TLS 1.3 connections. Empty means the OpenSSL default is used.
+</ParamField>
+
+<ParamField path="tls_prefer_server_ciphers" type="boolean" default="false">
+  When `true`, the server's cipher preference order is used instead of the client's.
+</ParamField>
+
+<ParamField path="tls_session_caching" type="boolean" default="false">
+  Enables TLS session caching and session tickets, which can reduce handshake overhead for reconnecting clients.
+</ParamField>
+
+<ParamField path="tls_session_cache_size" type="number" default="20480">
+  Maximum number of TLS sessions to store in the session cache.
+</ParamField>
+
+<ParamField path="tls_session_cache_timeout" type="number" default="300">
+  Time in seconds before a cached TLS session expires.
+</ParamField>
+
+<ParamField path="no_tls_on_admin_port" type="boolean" default="false">
+  When `true`, allows non-TLS connections on the admin port even when `--tls` is enabled globally. Useful when the admin port is only accessible over a trusted internal network.
+</ParamField>
+
+<ParamField path="tls_replication" type="boolean" default="false">
+  Enables TLS on the replication connection between a replica and its master. Both the replica and master must have TLS configured.
+</ParamField>
+
+---
+
+## Connecting clients with TLS
+
+### redis-cli
+
+Use the `--tls` flag with `redis-cli`. For self-signed certificates, also pass `--insecure`:
+
+```bash
+# Connect with TLS, skip certificate verification (self-signed cert)
+redis-cli --tls --insecure -p 6380 PING
+
+# Connect with TLS and verify against a CA certificate
+redis-cli --tls --cacert /path/to/ca.cert -p 6380 PING
+
+# Connect with mutual TLS (client certificate required)
+redis-cli --tls \
+  --cacert /path/to/ca.cert \
+  --cert /path/to/client.cert \
+  --key /path/to/client.key \
+  -p 6380 PING
+```
+
+### OpenSSL s_client (for debugging)
+
+```bash
+openssl s_client -state -crlf -connect 127.0.0.1:6380
+```
+
+---
+
+## Mutual TLS (mTLS)
+
+When you want clients to authenticate themselves with certificates, provide `--tls_ca_cert_file` or `--tls_ca_cert_dir`. Dragonfly then requires every connecting client to present a certificate signed by the specified CA.
+
+<Steps>
+  <Step title="Generate a CA key and certificate">
+    ```bash
+    openssl genrsa -out ca.key 4096
+    openssl req -new -x509 -key ca.key -out ca.cert -days 3650 -subj "/CN=my-ca"
+    ```
+  </Step>
+  <Step title="Generate and sign a client certificate">
+    ```bash
+    openssl genrsa -out client.key 2048
+    openssl req -new -key client.key -out client.csr -subj "/CN=client"
+    openssl x509 -req -in client.csr -CA ca.cert -CAkey ca.key \
+      -CAcreateserial -out client.cert -days 365
+    ```
+  </Step>
+  <Step title="Start Dragonfly with mTLS">
+    ```bash
+    ./dragonfly \
+      --tls \
+      --tls_key_file=server.key \
+      --tls_cert_file=server.cert \
+      --tls_ca_cert_file=ca.cert \
+      --port 6380
+    ```
+  </Step>
+  <Step title="Connect with the client certificate">
+    ```bash
+    redis-cli --tls \
+      --cacert ca.cert \
+      --cert client.cert \
+      --key client.key \
+      -p 6380 PING
+    ```
+  </Step>
+</Steps>

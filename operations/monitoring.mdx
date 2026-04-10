@@ -1,0 +1,145 @@
+---
+title: 'Monitoring Dragonfly with Prometheus and Grafana'
+description: 'Monitor Dragonfly using its built-in HTTP console, Prometheus-compatible metrics endpoint, and the official Grafana dashboard for full observability.'
+keywords: ['monitoring', 'prometheus', 'grafana', 'metrics', 'http console', 'slowlog', 'dragonfly observability']
+---
+
+Dragonfly exposes a built-in HTTP console and Prometheus-compatible metrics on the same TCP port it uses for Redis traffic. No separate exporter is required. You can connect a Grafana instance to Prometheus with the provided dashboard to get full visibility into memory usage, throughput, latency, and connection counts.
+
+## HTTP console
+
+By default, Dragonfly listens on port 6379 and auto-detects whether an incoming connection is speaking the Redis protocol or HTTP. Open `http://localhost:6379` in a browser to access the HTTP console.
+
+The console exposes a `/metrics` endpoint compatible with Prometheus:
+
+```
+http://localhost:6379/metrics
+```
+
+This behavior is controlled by the `--primary_port_http_enabled` flag, which defaults to `true`.
+
+<Warning>
+The HTTP console is intended for use inside a trusted network. If you expose Dragonfly's TCP port (6379) externally, disable the console to prevent unauthenticated access:
+
+```bash
+dragonfly --noprimary_port_http_enabled
+```
+
+Alternatively, use the equivalent boolean form: `--primary_port_http_enabled=false`.
+</Warning>
+
+## Admin port
+
+For environments where you want to separate administrative HTTP access from the main Redis port, Dragonfly supports a dedicated admin port:
+
+| Flag | Default | Description |
+|------|---------|-------------|
+| `--admin_port` | disabled | Enables admin access on the specified port. Supports both HTTP and RESP protocols. |
+| `--admin_bind` | any | Binds the admin console to a specific network address. |
+| `--admin_nopass` | false | Allows open admin access without an auth token. |
+
+Example — expose the admin console only on localhost, on port 9999:
+
+```bash
+dragonfly --admin_port=9999 --admin_bind=127.0.0.1
+```
+
+## Prometheus scrape config
+
+Add Dragonfly as a scrape target in your `prometheus.yml`. Because Dragonfly serves metrics directly on its main port, no sidecar exporter is needed:
+
+```yaml
+scrape_configs:
+  - job_name: dragonfly
+    scrape_interval: 5s
+    static_configs:
+      - targets: ['localhost:6379']
+```
+
+The official monitoring setup in `tools/local/monitoring/prometheus/prometheus.yml` uses a 1-second scrape interval and targets `host.docker.internal:6379` when running Prometheus inside Docker:
+
+```yaml
+scrape_configs:
+  - job_name: dragonfly
+    scrape_interval: 1s
+    static_configs:
+      - targets: ['host.docker.internal:6379']
+```
+
+## Grafana dashboard
+
+A pre-built Grafana dashboard for Dragonfly is included in the repository at `tools/local/monitoring/grafana/provisioning/dashboards/dragonfly.json`. It is pre-configured to use the Prometheus datasource and covers the key metrics described below.
+
+The `tools/local/monitoring/` directory also contains a `docker-compose.yml` that spins up Prometheus, Grafana, and a node exporter together for local development:
+
+```bash
+docker compose -f tools/local/monitoring/docker-compose.yml up
+```
+
+Grafana will be available at `http://localhost:3000` and Prometheus at `http://localhost:9090`.
+
+## Key metrics to watch
+
+<CardGroup cols={2}>
+  <Card title="Memory usage" icon="memory">
+    Track RSS and used memory to detect unexpected growth and approach to `maxmemory` limits.
+  </Card>
+  <Card title="QPS (queries per second)" icon="chart-line">
+    Monitor total command throughput and per-command rates to understand workload patterns.
+  </Card>
+  <Card title="Latency (P99, P99.9)" icon="clock">
+    Watch tail latency percentiles. P99 latency should remain well under 1ms on adequately sized instances.
+  </Card>
+  <Card title="Connection count" icon="plug">
+    Track connected client count to detect connection leaks or unexpected spikes.
+  </Card>
+</CardGroup>
+
+## Checking server stats with INFO
+
+Use `redis-cli` to inspect runtime statistics at any time:
+
+```bash
+redis-cli -h 127.0.0.1 -p 6379 INFO
+```
+
+To retrieve a specific section:
+
+```bash
+# Memory statistics
+redis-cli INFO memory
+
+# Replication status
+redis-cli INFO replication
+
+# Client connections
+redis-cli INFO clients
+
+# Command statistics
+redis-cli INFO stats
+```
+
+The `INFO` command output is identical in structure to Redis, so existing tooling and scripts that parse Redis `INFO` output work with Dragonfly without changes.
+
+## Tracking slow commands with SLOWLOG
+
+Dragonfly supports the `SLOWLOG` command, which records commands that exceed a configurable execution time threshold.
+
+```bash
+# View the last 10 slow commands
+redis-cli SLOWLOG GET 10
+
+# Check how many slow log entries are recorded
+redis-cli SLOWLOG LEN
+
+# Reset the slow log
+redis-cli SLOWLOG RESET
+```
+
+Configure the slow log threshold (in microseconds) at startup:
+
+```bash
+dragonfly --slowlog_log_slower_than=10000
+```
+
+A value of `10000` records any command taking longer than 10 milliseconds. Set to `0` to log every command (useful for debugging, not recommended in production).

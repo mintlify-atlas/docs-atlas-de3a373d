@@ -1,0 +1,139 @@
+---
+title: 'Build Dragonfly from Source'
+description: 'Compile Dragonfly on Linux or FreeBSD from source using CMake and Ninja, with options to enable or disable cloud, search, and tiering modules.'
+keywords: ['dragonfly', 'build', 'source', 'cmake', 'ninja', 'linux', 'compile']
+---
+
+Building Dragonfly from source gives you full control over which modules are included and allows you to run the latest unreleased code. Dragonfly targets Linux (kernel 5.11 or later recommended) and FreeBSD. macOS is not supported for production use — run Docker instead.
+
+## Prerequisites
+
+Dragonfly uses the `helio` library for I/O and threading, which is included as a git submodule. You need to clone with `--recursive` and install a few system packages before building.
+
+<Steps>
+  <Step title="Install system dependencies">
+    Install the required packages for your operating system:
+
+    <CodeGroup>
+
+    ```bash Ubuntu / Debian
+    sudo apt install ninja-build libunwind-dev libboost-context-dev libssl-dev \
+         autoconf-archive libtool cmake g++ bison zlib1g-dev
+    ```
+
+    ```bash Fedora
+    sudo dnf install -y automake boost-devel g++ git cmake libtool ninja-build \
+         openssl-devel libunwind-devel autoconf-archive patch bison libstdc++-static
+    ```
+
+    ```bash openSUSE
+    sudo zypper install automake boost-devel gcc-c++ git cmake libtool ninja \
+         openssl-devel libunwind-devel autoconf-archive patch bison \
+         libboost_context-devel libboost_system-devel
+    ```
+
+    ```bash FreeBSD
+    pkg install -y git bash cmake ninja libunwind boost-libs autoconf automake libtool gmake bison
+    ```
+
+    </CodeGroup>
+  </Step>
+
+  <Step title="Clone the repository">
+    Clone with `--recursive` to also fetch the `helio` submodule:
+
+    ```bash
+    git clone --recursive https://github.com/dragonflydb/dragonfly && cd dragonfly
+    ```
+  </Step>
+
+  <Step title="Configure the build">
+    Use the `helio/blaze.sh` wrapper to run CMake. The `-release` flag produces an optimized build suitable for benchmarking and production:
+
+    ```bash
+    ./helio/blaze.sh -release
+    ```
+
+    This creates a `build-opt/` directory with the configured build system.
+
+    <Note>
+      Omitting `-release` produces a debug build in `build-dbg/`. Debug builds are slower but include assertions and are recommended for development.
+    </Note>
+  </Step>
+
+  <Step title="Build the Dragonfly binary">
+    ```bash
+    cd build-opt && ninja dragonfly
+    ```
+
+    The compiled binary is placed at `build-opt/dragonfly`.
+  </Step>
+
+  <Step title="Run Dragonfly">
+    ```bash
+    ./dragonfly --alsologtostderr
+    ```
+
+    Dragonfly is now listening on port `6379` and answers to both Redis protocol and HTTP requests.
+
+    Connect with `redis-cli`:
+
+    ```bash
+    redis-cli
+    ```
+
+    ```
+    127.0.0.1:6379> set hello world
+    OK
+    127.0.0.1:6379> keys *
+    1) "hello"
+    127.0.0.1:6379> get hello
+    "world"
+    ```
+
+    Or open a browser and navigate to `http://localhost:6379`.
+  </Step>
+</Steps>
+
+## Build options
+
+Pass CMake options to `helio/blaze.sh` using the `-D` prefix. Options are `ON` by default unless stated otherwise.
+
+| Option                 | Description                                                                                                  |
+|------------------------|--------------------------------------------------------------------------------------------------------------|
+| `WITH_AWS`             | Include AWS client. Required for cloud snapshots to S3.                                                      |
+| `WITH_GCP`             | Include GCP client. Required for cloud snapshots to GCS.                                                     |
+| `WITH_GPERF`           | Include the gperf tracing profiler.                                                                          |
+| `WITH_TIERING`         | Include the tiered storage module for disk-backed large datasets.                                            |
+| `WITH_SEARCH`          | Include the full-text search module.                                                                         |
+| `WITH_COLLECTION_CMDS` | Include commands for collections (SET, HSET, ZSET).                                                         |
+| `WITH_EXTENSION_CMDS`  | Include extension commands (Bloom, HLL, JSON, and others).                                                   |
+| `USE_MOLD`             | Use the mold linker with Link Time Optimization (LTO). Reduces link time and improves runtime performance. Recommended for benchmarking and production. |
+
+### Example: minimal debug build
+
+To build as fast as possible during development, disable optional modules:
+
+```bash
+./helio/blaze.sh -DWITH_GPERF=OFF -DWITH_AWS=OFF -DWITH_GCP=OFF \
+    -DWITH_TIERING=OFF -DWITH_SEARCH=OFF \
+    -DWITH_COLLECTION_CMDS=OFF -DWITH_EXTENSION_CMDS=OFF
+```
+
+### Example: production-optimized build
+
+```bash
+./helio/blaze.sh -release -DUSE_MOLD=ON
+cd build-opt && ninja dragonfly
+```
+
+## Next steps
+
+<CardGroup cols={2}>
+  <Card title="Docker quickstart" icon="docker" href="/getting-started/docker">
+    Prefer a container-based setup? Run Dragonfly with a single `docker run` command.
+  </Card>
+  <Card title="Configuration and flags" icon="sliders" href="/configuration/flags">
+    Set passwords, memory limits, snapshot schedules, and other runtime options.
+  </Card>
+</CardGroup>

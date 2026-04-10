@@ -1,0 +1,128 @@
+---
+title: 'Switch from Memcached to Dragonfly'
+description: 'Dragonfly supports the Memcached protocol natively on a dedicated port, so you can migrate without changing your Memcached client code.'
+keywords: ['memcached migration', 'memcached replacement', 'dragonfly memcached compatible', 'memcached protocol']
+---
+
+Dragonfly supports the Memcached protocol natively via a dedicated port. You enable it with a single flag, then point your existing Memcached clients at the new address — no client code changes required. As an added advantage, Dragonfly serves both Redis and Memcached clients simultaneously from the same process, letting you consolidate two separate caches into one.
+
+## Enabling the Memcached port
+
+Start Dragonfly with the `--memcached_port` flag to activate Memcached protocol support alongside the default Redis port:
+
+```bash
+dragonfly --memcached_port=11211 --logtostderr
+```
+
+Dragonfly will then accept:
+
+- **Redis clients** on port `6379` (default)
+- **Memcached clients** on port `11211`
+
+Both ports share the same underlying data store. A key written via the Memcached protocol is immediately visible to Redis clients, and vice versa.
+
+## Migration steps
+
+<Steps>
+  <Step title="Start Dragonfly with the Memcached port enabled">
+    Launch Dragonfly and enable the Memcached-compatible port. You can run this alongside your existing Memcached instance to test before cutting over.
+
+    ```bash
+    dragonfly --memcached_port=11211 --logtostderr
+    ```
+
+    To also bind to a specific address or set memory limits:
+
+    ```bash
+    dragonfly --memcached_port=11211 --bind 0.0.0.0 --maxmemory=8gb --logtostderr
+    ```
+  </Step>
+  <Step title="Verify connectivity">
+    Confirm Dragonfly is responding to Memcached protocol commands:
+
+    ```bash
+    echo "stats" | nc 127.0.0.1 11211
+    ```
+
+    You should see Dragonfly's stats output in the Memcached text protocol format.
+  </Step>
+  <Step title="Point your Memcached clients at Dragonfly">
+    Update your application's Memcached connection string to point to Dragonfly's address and port. No other changes to client code are needed.
+
+    ```bash
+    # Before: connecting to Memcached
+    # host: 127.0.0.1, port: 11211
+
+    # After: same address, same port — now backed by Dragonfly
+    # host: 127.0.0.1, port: 11211
+    ```
+  </Step>
+  <Step title="Stop Memcached">
+    Once your application is validated against Dragonfly, shut down the original Memcached instance.
+
+    ```bash
+    # systemd
+    sudo systemctl stop memcached
+
+    # or send a shutdown signal directly
+    echo "shutdown" | nc 127.0.0.1 11211
+    ```
+  </Step>
+</Steps>
+
+## Supported Memcached commands
+
+Dragonfly supports all standard Memcached commands except `cas` (check-and-set):
+
+| Command | Supported |
+|---------|-----------|
+| `get` | Yes |
+| `set` | Yes |
+| `add` | Yes |
+| `replace` | Yes |
+| `delete` | Yes |
+| `incr` | Yes |
+| `decr` | Yes |
+| `flush_all` | Yes |
+| `stats` | Yes |
+| `cas` | **No** |
+
+<Warning>
+The `cas` (check-and-set) command is not supported. If your application relies on `cas` for compare-and-swap operations, you will need to rewrite those paths — for example, using Redis's `WATCH`/`MULTI`/`EXEC` transactions via the Redis port.
+</Warning>
+
+## Performance comparison
+
+Benchmarks were run on a `c6gn.16xlarge` instance on AWS. Dragonfly outperforms Memcached in write throughput by a significant margin, while delivering comparable latency. For reads, Memcached achieves lower latency at lower throughput; Dragonfly achieves higher throughput.
+
+### SET benchmark
+
+| Server | QPS (thousands) | P99 latency | P99.9 latency |
+|--------|:--------------:|:-----------:|:-------------:|
+| Dragonfly | **3,844K** | **0.9ms** | **2.4ms** |
+| Memcached | 806K | 1.6ms | 3.2ms |
+
+Dragonfly delivers **~4.8x more write throughput** than Memcached. The difference is due to contention on the write path in Memcached under high throughput — see the [Memcached benchmark analysis](https://github.com/dragonflydb/dragonfly/blob/main/docs/memcached_benchmark.md) for details.
+
+### GET benchmark
+
+| Server | QPS (thousands) | P99 latency | P99.9 latency |
+|--------|:--------------:|:-----------:|:-------------:|
+| Dragonfly | **3,717K** | 1ms | 2.4ms |
+| Memcached | 2,100K | **0.34ms** | **0.6ms** |
+
+Memcached achieves lower read latency at lower throughput. Dragonfly achieves higher throughput (~1.8x more QPS) at slightly higher latency.
+
+<Note>
+All benchmarks were run using `memtier_benchmark` on AWS `c6gn.16xlarge`, with the load generator on a separate machine in the same availability zone.
+</Note>
+
+## Running Redis and Memcached clients simultaneously
+
+A key advantage of Dragonfly is that both protocol ports share the same data store. You can serve Redis and Memcached clients from a single Dragonfly instance:
+
+```bash
+dragonfly --port 6379 --memcached_port 11211 --logtostderr
+```
+
+This lets you migrate incrementally — keeping Memcached clients working while gradually moving them to the Redis protocol — or consolidate separate Redis and Memcached deployments into a single process, reducing infrastructure complexity and cost.

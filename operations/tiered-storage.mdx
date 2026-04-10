@@ -1,0 +1,164 @@
+---
+title: "Tiered Storage: Extend Dragonfly Beyond RAM"
+description: "Use Dragonfly's tiered storage to spill cold data from RAM to NVMe SSDs, keeping hot data fast while serving datasets larger than available memory."
+---
+
+Dragonfly's tiered storage lets you serve datasets that exceed the amount of available RAM by automatically offloading infrequently accessed (cold) values to an NVMe SSD. Hot data stays in memory where it can be accessed at nanosecond speeds; cold data is read from disk only when a command explicitly requests it. All of this happens transparently—clients use the same Redis-compatible API regardless of where a value is stored.
+
+## When to use tiered storage
+
+Tiered storage is most beneficial when:
+
+- Your working dataset is larger than the available RAM on a single instance.
+- A significant fraction of your data is accessed infrequently (cold data).
+- You have fast NVMe SSDs available and are optimizing for cost-per-GB over raw latency.
+- You want to delay or avoid horizontal sharding while your dataset grows.
+
+If your entire active dataset fits in RAM comfortably, there is no benefit to enabling tiered storage—it adds I/O overhead that is only justified when offloading cold data.
+
+## Build requirement
+
+Tiered storage is compiled into Dragonfly by default on Linux. The CMake option `WITH_TIERING` controls whether the tiering subsystem is included:
+
+```bash
+# Default: tiering enabled (Linux)
+./helio/blaze.sh
+
+# Explicitly enable
+./helio/blaze.sh -DWITH_TIERING=ON
+
+# Disable (e.g., for macOS builds or minimal builds)
+./helio/blaze.sh -DWITH_TIERING=OFF
+```
+
+<Note>
+Tiered storage is automatically disabled on macOS because it relies on Linux io_uring for asynchronous disk I/O. On Linux, `WITH_TIERING` defaults to `ON`.
+</Note>
+
+## Enabling tiered storage at runtime
+
+Tiered storage is activated by setting the `--tiered_prefix` flag to a file path prefix. Dragonfly creates one backing file per shard thread using this prefix:
+
+```bash
+dragonfly --tiered_prefix=/mnt/nvme/dragonfly-tier
+```
+
+This creates files such as `/mnt/nvme/dragonfly-tier-0`, `/mnt/nvme/dragonfly-tier-1`, and so on—one file per shard.
+
+<Warning>
+The `--tiered_prefix` flag comment in the source notes that `pipeline_squash` does not work well with tiered storage. Set `--pipeline_squash=0` when enabling tiering in production.
+</Warning>
+
+## Configuration flags
+
+| Flag | Default | Description |
+|------|---------|-------------|
+| `--tiered_prefix` | `""` (disabled) | Path and filename prefix for the tiered storage backing files. Tiering is disabled when empty. |
+| `--tiered_max_file_size` | `0` (auto) | Maximum total size of tiered backing files in bytes. `0` means Dragonfly uses up to 80% of the available filesystem space. |
+| `--tiered_min_value_size` | `64` | Minimum value size in bytes eligible for offloading. Must be at least 64. |
+| `--tiered_offload_threshold` | `0.5` | Ratio of free memory (`free / maxmemory`) below which Dragonfly starts offloading cold values to disk. |
+| `--tiered_upload_threshold` | `0.1` | Ratio of free memory below which Dragonfly stops uploading (warming up) values from disk back to RAM. |
+| `--tiered_storage_write_depth` | `200` | Maximum number of concurrent stash (write-to-disk) operations issued by the background offload loop. |
+| `--tiered_experimental_cooling` | `true` | When enabled, uses an intermediate "cooling" layer before final offload, reducing premature eviction of recently accessed values. |
+| `--tiered_experimental_hash_support` | `false` | Experimental: enables offloading of hash datatype values. |
+| `--tiered_experimental_list_support` | `false` | Experimental: enables offloading of list nodes. |
+
+## How async tiering works
+
+The previous (synchronous) tiering design performed all disk I/O inline on the shard thread. This blocked the shard while waiting for reads or writes to complete, adding latency to every command that touched a tiered value.
+
+The current async design decouples command execution from disk I/O:
+
+<Steps>
+  <Step title="Command issues async request">
+    When a command (for example `GET`) encounters a value that has been offloaded to disk, the shard thread issues an asynchronous read request and returns a `ResultFuture` to the coordinating fiber rather than blocking.
+  </Step>
+  <Step title="Coordinator awaits the future">
+    The coordinator fiber suspends and allows other fibers—and therefore other commands—to run while the disk read is in flight. This is the key difference from the old inline design: the shard thread is not stalled.
+  </Step>
+  <Step title="Disk read completes via callback">
+    When the io_uring read finishes, a callback on the shard thread receives the data, fulfills the future, and wakes the waiting coordinator fiber.
+  </Step>
+  <Step title="Result returned to client">
+    The coordinator sends the response to the client. The total wall-clock latency includes the disk seek time, but no other commands are blocked during that window.
+  </Step>
+</Steps>
+
+### Deduplicating concurrent reads
+
+If two commands simultaneously request the same offloaded value, Dragonfly tracks pending reads by their disk segment offset. The second command attaches its callback to the already-in-flight read rather than issuing a duplicate I/O operation—a single disk read serves both commands.
+
+### Write (stash) path
+
+When free memory falls below `--tiered_offload_threshold`, a background loop selects cold in-memory values and offloads them to disk. Each stash:
+
+1. Allocates a segment in the backing file via `ExternalAllocator`.
+2. Copies the value into a registered io_uring buffer.
+3. Issues an async write; the in-memory value is replaced with a disk reference once the write completes.
+
+Pending stashes are tracked with an incremental version counter so that a stale write (e.g., the value was deleted before the stash completed) is discarded safely.
+
+### Read-modify-write operations
+
+Commands like `APPEND` that must read a value before modifying it work as follows:
+
+1. An async read fetches the current value from disk.
+2. A post-read handler runs on the shard thread to apply the modification in memory.
+3. The old disk segment is freed; if the value remains large enough, it may be re-stashed.
+
+This means `APPEND` on a tiered value becomes an `IO_READ` followed by an in-memory mutation, not an in-place disk modification (which would require random writes at sub-page granularity—not supported).
+
+## API-to-I/O translation
+
+| Command sequence | I/O operations | Notes |
+|-----------------|---------------|-------|
+| `SET` (overwrite tiered value) | `Delete` | The disk reference is removed; no disk write needed. |
+| `GET` (tiered value) | **`Read`**, optional `Delete` | Reads value; may warm it up to RAM. |
+| `DEL` (tiered value) | `Delete` | Removes disk reference immediately. |
+| `APPEND` (tiered value) | **`Read`**, `Delete` | Read-modify-write; old segment freed after modification. |
+| `SET` then `DEL` (in flight) | **`TryStash`**, `CancelStash` or `Delete` | If `DEL` arrives before the stash completes, `CancelStash` discards the pending write. |
+
+## Best practices
+
+<CardGroup cols={2}>
+  <Card title="Use NVMe SSDs" icon="bolt">
+    The async design hides most I/O latency, but the absolute seek time of the underlying device still adds to tail latency. NVMe SSDs (PCIe Gen 3/4) are strongly recommended. The `--tiered_prefix` flag comment in the Dragonfly source explicitly advises high-performance NVMe drives.
+  </Card>
+  <Card title="Size RAM for your hot set" icon="memory">
+    Tiered storage works best when RAM can hold your hot working set. A common starting point is sizing RAM for 20–30% of your total dataset and letting the remainder spill to disk. Monitor `tiered_entries` in the `INFO` stats to observe the split.
+  </Card>
+  <Card title="Tune offload thresholds" icon="sliders">
+    `--tiered_offload_threshold=0.5` means offloading starts when less than 50% of `maxmemory` is free. Lower this value to keep more data in RAM; raise it to offload more aggressively.
+  </Card>
+  <Card title="Disable pipeline squash" icon="xmark">
+    The tiered storage implementation has known compatibility issues with pipeline squashing. Add `--pipeline_squash=0` to your startup flags when tiering is enabled.
+  </Card>
+</CardGroup>
+
+## Monitoring tiered storage
+
+Key fields available in Dragonfly's metrics output:
+
+| Metric | Description |
+|--------|-------------|
+| `tiered_entries` | Number of entries currently stored on disk |
+| `tiered_used_bytes` | Bytes currently allocated in the tiered backing files |
+| `tiered_stats.total_stashes` | Cumulative number of values offloaded to disk |
+| `tiered_stats.total_fetches` | Cumulative number of values read back from disk |
+| `tiered_stats.total_uploads` | Cumulative number of values warmed back to RAM |
+
+Use `redis-cli INFO all` or the Prometheus endpoint at `:6379/metrics` to observe these counters in real time.
+
+## Complete example
+
+```bash
+dragonfly \
+  --maxmemory=8gb \
+  --tiered_prefix=/mnt/nvme/dragonfly \
+  --tiered_max_file_size=100gb \
+  --tiered_offload_threshold=0.3 \
+  --tiered_upload_threshold=0.05 \
+  --pipeline_squash=0
+```
+
+This configuration allocates 8 GB of RAM and up to 100 GB of NVMe storage. Offloading starts when free RAM drops below 30% of the 8 GB limit (2.4 GB free), and uploading back to RAM stops when free RAM drops below 5% (400 MB free).

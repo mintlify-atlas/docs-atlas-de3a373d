@@ -1,0 +1,100 @@
+---
+title: 'Dragonfly: Redis-Compatible In-Memory Data Store'
+description: 'Dragonfly is a modern in-memory data store fully compatible with Redis and Memcached APIs, delivering 25x more throughput on up to 80% fewer resources.'
+keywords: ['dragonfly', 'redis', 'memcached', 'in-memory', 'cache', 'database', 'performance']
+---
+
+Dragonfly is an in-memory data store built for modern application workloads. Fully compatible with Redis and Memcached APIs, Dragonfly requires no code changes to adopt. Compared to legacy in-memory datastores, Dragonfly delivers 25x more throughput, higher cache hit rates with lower tail latency, and can run on up to 80% fewer resources for the same sized workload.
+
+## What is Dragonfly?
+
+Dragonfly is a drop-in replacement for Redis and Memcached that uses a [shared-nothing architecture](https://en.wikipedia.org/wiki/Shared-nothing_architecture) to partition the keyspace across threads. Each thread manages its own dictionary slice ("shard"), enabling true vertical scaling without the bottlenecks of single-threaded Redis.
+
+Key properties:
+
+- **Full Redis and Memcached API compatibility** — no client code changes required
+- **Vertical scaling** — throughput grows with instance size, unlike single-threaded Redis
+- **25x throughput** — reaches 3.8M+ QPS on network-enhanced instances; up to 10M QPS in pipeline mode
+- **30% lower memory** in steady state vs. Redis; no memory spike during snapshots
+- **Sub-millisecond latency** — P99 latency under 1ms at peak throughput
+- **Native HTTP console** — accessible on the same TCP port as Redis (6379)
+- **Prometheus-compatible metrics** — available at `:6379/metrics`
+
+## Get started
+
+<CardGroup cols={2}>
+  <Card title="Docker quickstart" icon="docker" href="/getting-started/docker">
+    Run Dragonfly in seconds using a single `docker run` command. No installation required.
+  </Card>
+  <Card title="Build from source" icon="hammer" href="/getting-started/build-from-source">
+    Compile Dragonfly on Linux or FreeBSD with full control over build options.
+  </Card>
+  <Card title="Configuration and flags" icon="sliders" href="/configuration/flags">
+    Explore all runtime flags: ports, passwords, memory limits, snapshots, and more.
+  </Card>
+  <Card title="Architecture overview" icon="sitemap" href="/architecture/overview">
+    Learn about the shared-nothing design, DashTable, and the VLL transaction model.
+  </Card>
+</CardGroup>
+
+## Performance benchmarks
+
+All benchmarks use `memtier_benchmark` against AWS instances. Dragonfly throughput scales with core count; Redis is bottlenecked by its single-threaded architecture.
+
+### Dragonfly vs. Redis on `m5.large` (single-threaded baseline)
+
+`memtier_benchmark -c 20 --test-time 100 -t 4 -d 256 --distinct-client-seed`
+
+| Operation | Redis QPS | Redis P99 | Dragonfly QPS | Dragonfly P99 |
+|-----------|-----------|-----------|---------------|---------------|
+| SET       | 159K      | 0.82ms    | 173K          | 0.9ms         |
+| GET       | 194K      | 0.65ms    | 191K          | 0.8ms         |
+
+### Dragonfly vs. Redis on `m5.xlarge` (multi-core advantage)
+
+`memtier_benchmark -c 20 --test-time 100 -t 6 -d 256 --distinct-client-seed`
+
+| Operation | Redis QPS | Redis P99 | Dragonfly QPS | Dragonfly P99 |
+|-----------|-----------|-----------|---------------|---------------|
+| SET       | 190K      | 0.97ms    | 279K          | 1.48ms        |
+| GET       | 220K      | 0.8ms     | 305K          | 0.87ms        |
+
+On the most network-capable instance (`c6gn.16xlarge`), Dragonfly crosses **3.8M QPS** — a 25x increase over Redis. In pipeline mode (`--pipeline=30`), Dragonfly reaches **10M QPS** for SET and **15M QPS** for GET.
+
+### P99 latency at peak throughput (`c6gn.16xlarge`)
+
+| Operation | r6g    | c6gn  | c7g   |
+|-----------|--------|-------|-------|
+| SET       | 0.8ms  | 1ms   | 1ms   |
+| GET       | 0.9ms  | 0.9ms | 0.8ms |
+| SETEX     | 0.9ms  | 1.1ms | 1.3ms |
+
+### Dragonfly vs. Memcached on `c6gn.16xlarge`
+
+#### SET benchmark
+
+| Server    | QPS (thousands) | P99    | P99.9  |
+|-----------|-----------------|--------|--------|
+| Dragonfly | 3844            | 0.9ms  | 2.4ms  |
+| Memcached | 806             | 1.6ms  | 3.2ms  |
+
+#### GET benchmark
+
+| Server    | QPS (thousands) | P99    | P99.9  |
+|-----------|-----------------|--------|--------|
+| Dragonfly | 3717            | 1ms    | 2.4ms  |
+| Memcached | 2100            | 0.34ms | 0.6ms  |
+
+Memcached shows lower read latency at lower throughput; Dragonfly outperforms it in both write and read throughput.
+
+## Memory efficiency
+
+Dragonfly is 30% more memory efficient than Redis in the idle state. During snapshotting (`BGSAVE`), Redis memory usage spikes to nearly 3x that of Dragonfly. Dragonfly uses a novel fork-less snapshotting algorithm that produces no visible memory increase during the snapshot phase.
+
+## License
+
+Dragonfly is released under [BSL 1.1](https://spdx.org/licenses/BUSL-1.1.html) (Business Source License). The source code is free to use and modify as long as you do not sell services directly related to Dragonfly or in-memory datastores. This is a "source available" license — more permissive than AGPL, but not an OSI-approved open-source license.
+
+<Info>
+  You are free to use Dragonfly in production for your own applications. The restriction applies only to offering Dragonfly as a managed service to others.
+</Info>

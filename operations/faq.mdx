@@ -1,0 +1,74 @@
+---
+title: 'Dragonfly Frequently Asked Questions'
+description: 'Answers to common questions about Dragonfly: licensing, production readiness, benchmark results, Redis Cluster compatibility, and missing commands.'
+keywords: ['dragonfly faq', 'dragonfly license', 'dragonfly production', 'redis cluster emulation', 'memcached port']
+---
+
+This page answers the most common questions about Dragonfly, covering licensing, performance expectations, Redis compatibility, and how to handle gaps in command coverage.
+
+<AccordionGroup>
+  <Accordion title="What is the license model of Dragonfly? Is it open source?">
+    Dragonfly is released under [BSL 1.1](https://spdx.org/licenses/BUSL-1.1.html) (Business Source License). BSL 1.1 is a "source available" license — it is not an OSI-approved open-source license.
+
+    In practical terms, the source code is free to use and modify as long as you do not sell services directly related to Dragonfly or in-memory datastores. You are free to use Dragonfly in your own production applications. The restriction applies only to offering Dragonfly as a managed service to others.
+
+    Dragonfly follows the same licensing approach taken by other companies such as Elastic, MongoDB, Cockroach Labs, and Redpanda.
+  </Accordion>
+
+  <Accordion title="Can I use Dragonfly in production?">
+    From a licensing standpoint, yes — as long as you are not providing Dragonfly as a managed service to others.
+
+    From a code maturity standpoint, Dragonfly's codebase is covered by unit tests and regression tests. However, as with any relatively new software, there may be edge cases that are difficult to anticipate. The recommended approach is to run your specific workload against Dragonfly for a few days before committing to production use.
+  </Accordion>
+
+  <Accordion title="We benchmarked Dragonfly and did not reach 4M QPS. Why?">
+    The 3.8M+ QPS figure was measured using `memtier_benchmark` on an AWS `c6gn.16xlarge` instance, which is specifically network-enhanced, running a recent Linux kernel. That instance has 64 vCPUs and unusually high network bandwidth.
+
+    Dragonfly will not reach that figure on a typical cloud instance, but it is still expected to deliver approximately **1M+ QPS on instances with 16–32 vCPUs**. Throughput scales with core count, so results vary significantly by instance type.
+  </Accordion>
+
+  <Accordion title="We can achieve the same throughput with multiple Redis Cluster nodes. Why use Dragonfly?">
+    Scaling Redis horizontally with a cluster does achieve higher aggregate throughput, but it comes with significant operational and functional trade-offs:
+
+    - **Operational complexity**: Managing, monitoring, and upgrading a multi-node Redis Cluster is substantially more work than operating a single instance.
+    - **Multi-key operation restrictions**: Redis Cluster restricts multi-key commands (such as `MSET`, `MGET`, and Lua scripts) to keys that hash to the same slot. Dragonfly maintains full single-node semantics for all operations regardless of how many cores it uses.
+    - **Total cost of ownership**: Dragonfly runs efficiently on instances as small as 8 GB and scales vertically to large machines with 2 TB of memory and 128 cores. This can reduce both hardware costs and the overhead of managing a cluster.
+    - **Stability**: Scaling out with many small instances can introduce instability and increased failure surface in production.
+
+    Dragonfly is designed to support both vertical and horizontal scaling, addressing the limitations of purely horizontal approaches.
+  </Accordion>
+
+  <Accordion title="A command I need is not implemented. What can I do?">
+    Dragonfly implements approximately 190 Redis commands, covering the large majority of real-world workloads — roughly equivalent to the Redis 5.0 API.
+
+    If a command your application depends on is missing, open an issue on the [Dragonfly GitHub Issues](https://github.com/dragonflydb/dragonfly/issues) page, or vote on an existing issue for that command. The team prioritizes missing commands based on their reported popularity.
+  </Accordion>
+
+  <Accordion title="Does Dragonfly support Redis Cluster clients?">
+    Yes. Dragonfly supports a cluster emulation mode that allows Redis Cluster-aware clients to connect to a single Dragonfly instance without modification.
+
+    Start Dragonfly with:
+
+    ```bash
+    dragonfly --cluster_mode=emulated
+    ```
+
+    In this mode, Dragonfly responds to cluster protocol commands (`CLUSTER INFO`, `CLUSTER SLOTS`, etc.) as if it were a single-shard cluster. Clients that use cluster-aware connection pooling (such as those built on `redis-py`, `ioredis`, or Lettuce in cluster mode) connect and operate normally.
+
+    <Note>
+    `emulated` is currently the only supported value for `--cluster_mode`. Native multi-node Dragonfly clustering is on the roadmap.
+    </Note>
+  </Accordion>
+
+  <Accordion title="Can I run both Redis and Memcached clients against the same Dragonfly instance?">
+    Yes. Dragonfly speaks both the Redis (RESP) and Memcached protocols. To enable Memcached support, start Dragonfly with the `--memcached_port` flag pointing to a separate port:
+
+    ```bash
+    dragonfly --port 6379 --memcached_port 11211
+    ```
+
+    Redis clients connect to port 6379 as usual. Memcached clients connect to port 11211. Both sets of clients read from and write to the same underlying keyspace.
+
+    Dragonfly supports all Memcached commands except `cas`.
+  </Accordion>
+</AccordionGroup>

@@ -1,0 +1,244 @@
+---
+title: "Deploy Dragonfly with Docker Compose"
+description: "Run Dragonfly in a production-ready Docker Compose setup with persistent storage, password authentication, resource limits, and log management."
+---
+
+Docker Compose is the fastest way to run Dragonfly with persistent storage and proper resource configuration on a single host. The official compose file in the Dragonfly repository handles the critical `ulimit` setting and named volume mount that Dragonfly requires to operate correctly.
+
+<Steps>
+  <Step title="Get the Docker Compose file">
+    Download the official compose file from the Dragonfly repository:
+
+    ```bash
+    wget https://raw.githubusercontent.com/dragonflydb/dragonfly/main/contrib/docker/docker-compose.yml
+    ```
+
+    The file content is:
+
+    ```yaml docker-compose.yml
+    services:
+      dragonfly:
+        image: 'docker.dragonflydb.io/dragonflydb/dragonfly'
+        ulimits:
+          memlock: -1
+        ports:
+          - "6379:6379"
+        # For better performance, consider `host` mode instead `port` to avoid docker NAT.
+        # `host` mode is NOT currently supported in Swarm Mode.
+        # https://docs.docker.com/compose/compose-file/compose-file-v3/#network_mode
+        # network_mode: "host"
+        volumes:
+          - dragonflydata:/data
+    volumes:
+      dragonflydata:
+    ```
+
+    <Warning>
+      The `ulimits.memlock: -1` setting is required. Without it, Dragonfly cannot lock memory pages, which causes degraded performance and may prevent startup.
+    </Warning>
+  </Step>
+
+  <Step title="Add a password (recommended)">
+    Set `requirepass` via the `command` key or as an environment variable. Both approaches work — pick one.
+
+    <Tabs>
+      <Tab title="Via command flag">
+        ```yaml docker-compose.yml
+        services:
+          dragonfly:
+            image: 'docker.dragonflydb.io/dragonflydb/dragonfly'
+            ulimits:
+              memlock: -1
+            ports:
+              - "6379:6379"
+            command: dragonfly --requirepass=yourpassword
+            volumes:
+              - dragonflydata:/data
+        volumes:
+          dragonflydata:
+        ```
+      </Tab>
+      <Tab title="Via environment variable">
+        ```yaml docker-compose.yml
+        services:
+          dragonfly:
+            image: 'docker.dragonflydb.io/dragonflydb/dragonfly'
+            ulimits:
+              memlock: -1
+            ports:
+              - "6379:6379"
+            environment:
+              - DFLY_requirepass=yourpassword
+            volumes:
+              - dragonflydata:/data
+        volumes:
+          dragonflydata:
+        ```
+      </Tab>
+    </Tabs>
+
+    <Tip>
+      Dragonfly maps any flag to an environment variable using the `DFLY_` prefix followed by the exact flag name. `DFLY_requirepass` is equivalent to `--requirepass`.
+    </Tip>
+  </Step>
+
+  <Step title="Configure persistent storage">
+    The compose file mounts a named Docker volume at `/data`, which is the default snapshot directory for the Dragonfly Docker image. Snapshots are written to `/data/dump.rdb` by default.
+
+    To use a bind mount to a specific host directory instead:
+
+    ```yaml docker-compose.yml
+    services:
+      dragonfly:
+        image: 'docker.dragonflydb.io/dragonflydb/dragonfly'
+        ulimits:
+          memlock: -1
+        ports:
+          - "6379:6379"
+        volumes:
+          - /path/on/host:/data
+    ```
+
+    To control snapshot behavior, add flags to the `command` key:
+
+    ```yaml
+    command: dragonfly --dbfilename dump.rdb --snapshot_cron="0 * * * *"
+    ```
+
+    | Flag | Default | Description |
+    |------|---------|-------------|
+    | `--dir` | `/data` (Docker) | Directory for snapshot files |
+    | `--dbfilename` | `dump` | Base filename for the snapshot |
+    | `--snapshot_cron` | disabled | Cron schedule for automatic snapshots |
+  </Step>
+
+  <Step title="Set memory limits">
+    By default (`maxmemory=0`), Dragonfly auto-detects available memory. For shared hosts or containers with constrained resources, set an explicit limit:
+
+    ```yaml docker-compose.yml
+    services:
+      dragonfly:
+        image: 'docker.dragonflydb.io/dragonflydb/dragonfly'
+        ulimits:
+          memlock: -1
+        ports:
+          - "6379:6379"
+        command: dragonfly --maxmemory=4gb
+        volumes:
+          - dragonflydata:/data
+    volumes:
+      dragonflydata:
+    ```
+
+    <Note>
+      Set `maxmemory` to about 80% of the memory you want to allocate to Dragonfly to leave headroom for the operating system and connection overhead.
+    </Note>
+  </Step>
+
+  <Step title="Start Dragonfly">
+    Launch the service in detached mode:
+
+    ```bash
+    docker compose up -d
+    ```
+
+    Confirm the container is running:
+
+    ```bash
+    docker ps | grep dragonfly
+    ```
+
+    Follow the logs:
+
+    ```bash
+    docker compose logs -f dragonfly
+    ```
+  </Step>
+
+  <Step title="Connect with redis-cli">
+    From your host machine:
+
+    ```bash
+    redis-cli -h 127.0.0.1 -p 6379
+    ```
+
+    If you set a password:
+
+    ```bash
+    redis-cli -h 127.0.0.1 -p 6379 -a yourpassword
+    ```
+
+    Verify connectivity:
+
+    ```
+    127.0.0.1:6379> SET hello world
+    OK
+    127.0.0.1:6379> GET hello
+    "world"
+    127.0.0.1:6379> PING
+    PONG
+    ```
+
+    <Note>
+      Dragonfly also responds to HTTP on the same port. Open `http://localhost:6379` in a browser to access the HTTP admin console. Disable it in production with `--nohttp_admin_console` if you expose the port externally.
+    </Note>
+  </Step>
+
+  <Step title="Stop and remove the stack">
+    Stop the running containers:
+
+    ```bash
+    docker compose down
+    ```
+
+    To stop and remove volumes (deletes all data):
+
+    ```bash
+    docker compose down -v
+    ```
+  </Step>
+</Steps>
+
+## Performance tuning
+
+For production deployments, consider switching to host network mode to avoid Docker NAT overhead. This requires Linux and is not supported in Docker Swarm mode.
+
+```yaml docker-compose.yml
+services:
+  dragonfly:
+    image: 'docker.dragonflydb.io/dragonflydb/dragonfly'
+    ulimits:
+      memlock: -1
+    network_mode: "host"
+    volumes:
+      - dragonflydata:/data
+volumes:
+  dragonflydata:
+```
+
+<Warning>
+  When using `network_mode: "host"`, remove the `ports` mapping — the container shares the host's network stack directly and Dragonfly listens on port 6379 of the host.
+</Warning>
+
+## Complete example with all options
+
+```yaml docker-compose.yml
+services:
+  dragonfly:
+    image: 'docker.dragonflydb.io/dragonflydb/dragonfly'
+    ulimits:
+      memlock: -1
+    ports:
+      - "6379:6379"
+    command: >
+      dragonfly
+      --requirepass=yourpassword
+      --maxmemory=4gb
+      --snapshot_cron="0 * * * *"
+      --dbfilename=dump.rdb
+    volumes:
+      - dragonflydata:/data
+    restart: unless-stopped
+volumes:
+  dragonflydata:
+```
